@@ -1,0 +1,21 @@
+{
+  "paper_trading": true,
+  "symbol": "NIFTY",
+  "strike": 25850,
+  "option_type": "CE",
+  "lot_size": 65,
+  "lots": 1,
+  "exit_mode": "2-Part (Trend 75pt / Scalp 18pt)",
+  "entry_mode": "Signal close",
+  "max_risk": 40.0,
+  "min_vol_ratio": 1.3,
+  "min_adx": 20.0,
+  "allow_early": true,
+  "check_interval_seconds": 10,
+  "weekend_sim_mode": false,
+  "max_daily_trades": 3,
+  "user_id": "2672884",
+  "app_key": "4LuYOivdix",
+  "api_key": "r4DifAuS3d4f8qyCL9xuOPSOx5QKJNuATnq0r84cJCBvrKDYGxv9azrOVFzN2ikvnnsHKzipC6jiyZIkthM37FRKAh2pDqEwkBMY",
+  "session_id": "eyJhbGciOiJSUzI1NiIsInR5cCIgOiAiSldUIiwia2lkIiA6ICIyam9lOFVScGxZU3FTcDB3RDNVemVBQkgxYkpmOE4wSDRDMGVVSWhXUVAwIn0.eyJleHAiOjE4MDE1OTQ4NTcsImlhdCI6MTc5NjQxMDg4MSwianRpIjoib25ydHJ0Ojk0ZDMzODIzLWZhYTctZjZkOS1jMjgyLTdkYzhkZjk2MjBhZiIsImlzcyI6Imh0dHBzOi8vaWRhYXMuYWxpY2VibHVlb25saW5lLmNvbS9pZGFhcy9yZWFsbXMvQWxpY2VCbHVlIiwiYXVkIjoiYWNjb3VudCIsInN1YiI6IjAzY2MzNDk5LTQ0YzMtNDQ3Ny05ODZmLWZiNDE1ZThiNzdjZCIsInR5cCI6IkJlYXJlciIsImF6cCI6ImFsaWNlLWtiIiwic2lkIjoiODY2YzYyZWEtMDk3MC1lZTI0LWJhY2QtOGY3N2FmYjdjYmI4IiwiYWxsb3dlZC1vcmlnaW5zIjpbImh0dHA6Ly9sb2NhbGhvc3Q6MzAwMiIsImh0dHA6Ly9sb2NhbGhvc3Q6NTA1MCIsImh0dHA6Ly9sb2NhbGhvc3Q6OTk0MyIsImh0dHA6Ly9sb2NhbGhvc3Q6OTAwMCJdLCJyZWFsbV9hY2Nlc3MiOnsicm9sZXMiOlsib2ZmbGluZV9hY2Nlc3MiLCJkZWZhdWx0LXJvbGVzLWFsaWNlYmx1ZWtiIiwidW1hX2F1dGhvcml6YXRpb24iXX0sInJlc291cmNlX2FjY2VzcyI6eyJhbGljZS1rYiI6eyJyb2xlcyI6WyJHVUVTVF9VU0VSIiwiQUNUSVZFX1VTRVIiXX0sImFjY291bnQiOnsicm9sZXMiOlsibWFuYWdlLWFjY291bnQiLCJtYW5hZ2UtYWNjb3VudC1saW5rcyIsInZpZXctcHJvZmlsZSJdfX0sInNjb3BlIjoiZW1haWwgcHJvZmlsZSBvcGVuaWQiLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwidWNjIjoiMjY3Mjg4NCIsImNsaWVudFJvbGUiOlsiR1VFU1RfVVNFUiIsIkFDVElWRV9VU0VSIl0sIm5hbWUiOiJSQVZJIFZJSkFZIEJBSEFEVVIgQ0hBVUhBTiIsInByZWZlcnJlZF91c2VybmFtZSI6IjI2NzI4ODQiLCJnaXZlbl9uYW1lIjoiUkFWSSBWSUpBWSBCQUhBRFVSIENIQVVIQU4ifQ.cnez9zf3i3rzfvrtCCa-S29UBJEGKVSHbAQyWw4nXrboHPZA_aF1sA7UrRshnt7gz2mFNaddBgBgUoCVp7le3s8W_wvFTxlUkCtpsQm5OvDZ25dn_isXbYTwkYRJEiMpIhXKXIAhsSgb6_bob07g4wcxHaf-I9lzutGmJfNwhdHQZADxjtWXdY-g5YfXWzLF2Wrs-XC79xiW_nrRl8_uHrbuUl82D78K3VOtDlqGD3TWfA-lU3ME1TCNBLgaJUlH56usYGcSral49jCyN5sZhT98Aigc9SexCa1ovQLnCh1wQATt-1epnpWTwyhsJKMegRDyDZTtV3iAnf2qEqj-xA"
+}
