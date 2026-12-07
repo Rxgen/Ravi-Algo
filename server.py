@@ -6,6 +6,9 @@ Serves REST API and WebSockets for the Indian Option Algo Dashboard.
 import os
 import json
 import asyncio
+import subprocess
+import tempfile
+from datetime import datetime
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
@@ -13,7 +16,7 @@ from pydantic import BaseModel
 
 from alice_client import AliceClient
 from engine import TradingEngine
-from report_generator import generate_html_report
+from report_generator import generate_html_report, generate_decision_journal_html
 
 app = FastAPI(title="Ravi VWAP Indian Option Algo Dashboard")
 
@@ -148,10 +151,32 @@ class DynamicBacktestReq(BaseModel):
     clear: bool = True
     include_itm: bool = True
 
+class WeeklyBacktestReq(BaseModel):
+    days: int = 5
+    include_itm: bool = True
+
+class ArchiveExpiryReq(BaseModel):
+    days_back: int = 20
+    strike_range: int = 400
+
 @app.post("/api/backtest/alice-dynamic")
 def run_alice_dynamic_backtest(req: DynamicBacktestReq = DynamicBacktestReq()):
     """Simulates the dynamic ATM/ITM strike selection on the latest real Alice Blue day."""
     return engine.run_alice_dynamic_day_test(target_date=req.date, clear_existing=req.clear, include_itm=req.include_itm)
+
+@app.post("/api/backtest/alice-weekly")
+def run_alice_weekly_backtest(req: WeeklyBacktestReq = WeeklyBacktestReq()):
+    """Runs day-by-day dynamic backtest across the last N available real trading days."""
+    return engine.run_alice_weekly_backtest(days=req.days, include_itm=req.include_itm)
+
+@app.post("/api/archive/alice-expiry")
+def archive_alice_expiry(req: ArchiveExpiryReq = ArchiveExpiryReq()):
+    """Saves 1-min NIFTY Spot + active expiry ATM+/-range CE/PE candles to data/archive/."""
+    return engine.archive_alice_expiry(days_back=req.days_back, strike_range=req.strike_range)
+
+@app.get("/api/archive/list")
+def list_archives():
+    return {"archives": engine.list_archives()}
 
 @app.post("/api/trades/clear")
 def clear_trades():
@@ -173,6 +198,8 @@ class ConfigUpdate(BaseModel):
     allow_early: bool | None = None
     weekend_sim_mode: bool | None = None
     max_daily_trades: int | None = None
+    max_daily_sl: int | None = None
+    spot_bos_filter: bool | None = None
 
 @app.post("/api/config")
 def update_config(cfg: ConfigUpdate):
@@ -197,6 +224,8 @@ def update_config(cfg: ConfigUpdate):
         engine.strategy.allow_early = bool(cfg.allow_early)
     if cfg.max_daily_trades is not None:
         engine.strategy.max_daily_trades = int(cfg.max_daily_trades)
+    if cfg.max_daily_sl is not None:
+        engine.strategy.max_daily_sl = int(cfg.max_daily_sl)
 
     engine.log_audit("Configuration updated by user", "CONFIG")
     return {"status": "success", "config": engine.config}
@@ -205,13 +234,91 @@ def update_config(cfg: ConfigUpdate):
 def get_trades():
     return engine.trades
 
+@app.get("/api/market-map")
+def get_market_map():
+    return engine.last_market_map or {}
+
+@app.get("/api/weekly-scorecard")
+def get_weekly_scorecard():
+    return engine.last_weekly_scorecard or {}
+
 @app.get("/api/report")
 def get_trade_report(download: int = 0):
-    html_content = generate_html_report(engine.trades, engine.config)
+    html_content = generate_html_report(engine.trades, engine.config, engine.last_market_map)
     headers = {}
     if download:
         headers["Content-Disposition"] = 'attachment; filename="ravi_vwap_trade_report.html"'
     return HTMLResponse(content=html_content, headers=headers)
+
+def _find_headless_browser() -> str | None:
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+@app.get("/api/report/decision-pdf")
+def get_decision_journal_pdf():
+    """Generates and downloads a clean A4 PDF detailing how the algo made every trade decision."""
+    browser = _find_headless_browser()
+    if not browser:
+        return JSONResponse(status_code=500, content={"status": "error", "message": "Chrome/Edge not found for PDF generation."})
+
+    reports_dir = os.path.join(os.path.dirname(__file__), "data", "reports")
+    os.makedirs(reports_dir, exist_ok=True)
+
+    dates = sorted({str(t.get("entry_time") or "")[:10] for t in engine.trades if str(t.get("entry_time") or "")[:10]})
+    if len(dates) == 1:
+        tag = dates[0]
+    elif len(dates) > 1:
+        tag = f"{dates[0]}_to_{dates[-1]}"
+    else:
+        tag = (engine.last_market_map or {}).get("date") or datetime.now().strftime("%Y-%m-%d")
+
+    html_path = os.path.join(reports_dir, f"Algo_Decision_Journal_{tag}.html")
+    pdf_path = os.path.join(reports_dir, f"Algo_Decision_Journal_{tag}.pdf")
+
+    html_content = generate_decision_journal_html(engine.trades, engine.config, engine.last_market_map)
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(html_content)
+
+    profile_dir = os.path.join(tempfile.gettempdir(), "ravi_vwap_pdf_profile")
+    os.makedirs(profile_dir, exist_ok=True)
+    file_url = "file:///" + html_path.replace("\\", "/")
+
+    try:
+        subprocess.run(
+            [
+                browser,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-pdf-header-footer",
+                f"--user-data-dir={profile_dir}",
+                f"--print-to-pdf={pdf_path}",
+                file_url,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=35,
+        )
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": f"PDF render failed: {e}"})
+
+    if not os.path.isfile(pdf_path):
+        return JSONResponse(status_code=500, content={"status": "error", "message": "PDF file was not created."})
+
+    engine.log_audit(f"Generated Algo Decision Journal PDF -> data/reports/Algo_Decision_Journal_{tag}.pdf", "SYSTEM")
+    return FileResponse(
+        path=pdf_path,
+        media_type="application/pdf",
+        filename=f"Algo_Decision_Journal_{tag}.pdf",
+    )
 
 @app.get("/api/logs")
 def get_logs():

@@ -262,7 +262,105 @@ def _build_trade_svg(trade: dict) -> str:
     return "\n".join(svg)
 
 
-def generate_html_report(trades: list, config: dict) -> str:
+def _build_spot_smc_svg(market_map: dict) -> str:
+    bars = market_map.get("spot_bars") or []
+    if not bars:
+        return ""
+
+    w, h = 900, 235
+    pad_l, pad_r, pad_t, pad_b = 18, 94, 18, 22
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+
+    pdh = market_map.get("pdh")
+    pdl = market_map.get("pdl")
+    orh = market_map.get("orh")
+    orl = market_map.get("orl")
+    fib = market_map.get("fib") or {}
+    r50 = fib.get("r500")
+    r618 = fib.get("r618")
+
+    prices = [b["high"] for b in bars] + [b["low"] for b in bars]
+    for lv in (pdh, pdl, orh, orl):
+        if lv is not None:
+            prices.append(float(lv))
+    min_p = min(prices)
+    max_p = max(prices)
+    span = max(max_p - min_p, 10.0)
+    min_p -= span * 0.08
+    max_p += span * 0.08
+    span = max_p - min_p
+
+    def y_of(p):
+        return pad_t + plot_h - ((float(p) - min_p) / span) * plot_h
+
+    svg = [f'<svg viewBox="0 0 {w} {h}" class="eq-svg" xmlns="http://www.w3.org/2000/svg">']
+    svg.append(f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#ffffff"/>')
+
+    grid_ticks = []
+    for i in range(5):
+        p = min_p + (span * i / 4.0)
+        y = y_of(p)
+        svg.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{w - pad_r}" y2="{y:.1f}" stroke="#f1f5f9" stroke-width="1"/>')
+        grid_ticks.append((p, y))
+    svg.append(f'<line x1="{w - pad_r}" y1="{pad_t}" x2="{w - pad_r}" y2="{pad_t + plot_h}" stroke="#e2e8f0" stroke-width="1"/>')
+
+    axis_tags = []
+    for lv, lbl, col, dash in [
+        (pdh, "PDH", "#dc2626", "5,4"),
+        (pdl, "PDL", "#16a34a", "5,4"),
+        (orh, "ORH", "#d97706", "3,3"),
+        (orl, "ORL", "#0284c7", "3,3"),
+        (r50, "F.5", "#7c3aed", "2,4"),
+        (r618, "F.62", "#9333ea", "2,4"),
+    ]:
+        if lv is not None and min_p <= float(lv) <= max_p:
+            y = y_of(lv)
+            svg.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{w - pad_r}" y2="{y:.1f}" stroke="{col}" stroke-width="1.1" stroke-dasharray="{dash}"/>')
+            axis_tags.append({"raw_y": y, "bg": col, "label": f"{lbl} {float(lv):.0f}"})
+
+    n = len(bars)
+    step = plot_w / max(n, 1)
+    cw = max(2.2, min(7.0, step * 0.62))
+
+    def x_of(idx):
+        return pad_l + step * (idx + 0.5)
+
+    lbl_step = max(1, n // 8)
+    last_lx = -999.0
+    for idx, b in enumerate(bars):
+        if idx == 0 or idx == n - 1 or idx % lbl_step == 0:
+            x = x_of(idx)
+            if idx != 0 and (x - last_lx) < 48:
+                continue
+            last_lx = x
+            svg.append(f'<text x="{x:.1f}" y="{h - 6}" fill="#64748b" font-size="9.5" text-anchor="middle" font-family="monospace">{html.escape(b["time"])}</text>')
+
+    for idx, b in enumerate(bars):
+        x = x_of(idx)
+        yo, yc, yh, yl = y_of(b["open"]), y_of(b["close"]), y_of(b["high"]), y_of(b["low"])
+        col = "#16a34a" if b["close"] >= b["open"] else "#dc2626"
+        svg.append(f'<line x1="{x:.1f}" y1="{yh:.1f}" x2="{x:.1f}" y2="{yl:.1f}" stroke="{col}" stroke-width="1"/>')
+        svg.append(f'<rect x="{x - cw / 2:.1f}" y="{min(yo, yc):.1f}" width="{cw:.1f}" height="{max(1.5, abs(yc - yo)):.1f}" fill="{col}"/>')
+        if b.get("sweep") == "HIGH":
+            svg.append(f'<circle cx="{x:.1f}" cy="{max(pad_t + 4, yh - 5):.1f}" r="3" fill="#dc2626"/>')
+        elif b.get("sweep") == "LOW":
+            svg.append(f'<circle cx="{x:.1f}" cy="{min(pad_t + plot_h - 4, yl + 5):.1f}" r="3" fill="#16a34a"/>')
+
+    resolved_tags = _resolve_axis_slots(axis_tags, 16.5, pad_t + 9, pad_t + plot_h - 9)
+    for p, gy in grid_ticks:
+        if not any(abs(tag["y"] - gy) < 14.0 for tag in resolved_tags):
+            svg.append(f'<text x="{w - pad_r + 7}" y="{gy + 3.5:.1f}" fill="#64748b" font-size="9.5" font-family="monospace">{p:.0f}</text>')
+    for tag in resolved_tags:
+        ty = tag["y"]
+        svg.append(f'<rect x="{w - pad_r + 3}" y="{ty - 7.5:.1f}" width="86" height="15" rx="3" fill="{tag["bg"]}"/>')
+        svg.append(f'<text x="{w - pad_r + 7}" y="{ty + 3.5:.1f}" fill="#ffffff" font-size="9" font-weight="bold" font-family="monospace">{tag["label"]}</text>')
+
+    svg.append("</svg>")
+    return "\n".join(svg)
+
+
+def generate_html_report(trades: list, config: dict, market_map: dict | None = None) -> str:
     total_pnl = sum(float(t.get("pnl_rupees") or 0) for t in trades)
     wins = [t for t in trades if float(t.get("pnl_rupees") or 0) > 0]
     losses = [t for t in trades if float(t.get("pnl_rupees") or 0) < 0]
@@ -287,6 +385,19 @@ def generate_html_report(trades: list, config: dict) -> str:
         else:
             regime_cls = "reason-tag"
 
+        autopsy = t.get("autopsy") or {}
+        autopsy_html = ""
+        if autopsy.get("tag"):
+            atag = autopsy["tag"]
+            acls = "regime-trend" if atag in ("GOOD CAPITAL SAVE", "CLEAN CAPTURE") else "regime-scalp"
+            autopsy_html = f"""
+            <div class="autopsy-bar">
+              <span class="{acls}">{html.escape(atag)}</span>
+              <span class="autopsy-note">{html.escape(autopsy.get('note', ''))}</span>
+              <span class="mode-tag">{html.escape(autopsy.get('spot_note', ''))}</span>
+            </div>
+            """
+
         cards_html.append(f"""
         <section class="trade-card">
           <div class="trade-head">
@@ -300,6 +411,7 @@ def generate_html_report(trades: list, config: dict) -> str:
               {'+' if pnl >= 0 else ''}₹{pnl:,.2f} ({'+' if pts >= 0 else ''}{pts:.2f} pts)
             </div>
           </div>
+          {autopsy_html}
           <div class="meta-grid">
             <div><span>Entry Time</span><strong>{html.escape(str(t.get('entry_time', '-')))}</strong></div>
             <div><span>Exit Time</span><strong>{html.escape(str(t.get('exit_time', '-')))}</strong></div>
@@ -340,6 +452,27 @@ def generate_html_report(trades: list, config: dict) -> str:
     </section>
     """ if trades else ""
 
+    mm = market_map or {}
+    spot_block = ""
+    if mm.get("spot_bars"):
+        spot_svg = _build_spot_smc_svg(mm)
+        fib = mm.get("fib") or {}
+        smc = mm.get("smc_stats") or {}
+        spot_block = f"""
+        <section class="trade-card">
+          <div class="trade-head">
+            <div>
+              <span class="trade-id">NIFTY 50 Spot SMC &amp; Levels ({html.escape(str(mm.get('date', '')))})</span>
+              <span class="regime-trend">{html.escape(str(mm.get('regime_label', 'SESSION')))}</span>
+              <span class="mode-tag">BOS ↑{smc.get('bos_up', 0)} / ↓{smc.get('bos_dn', 0)} · Sweeps {smc.get('sweeps', 0)} · FVGs {smc.get('fvg_count', 0)}</span>
+            </div>
+            <div class="mode-tag">Fib 0.5: {fib.get('r500', '-')} · 0.618: {fib.get('r618', '-')}</div>
+          </div>
+          <div class="sub" style="margin-bottom:10px;">{html.escape(str(mm.get('diagnosis', '')))}</div>
+          {spot_svg}
+        </section>
+        """
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -372,6 +505,8 @@ def generate_html_report(trades: list, config: dict) -> str:
     .chart-svg, .eq-svg {{ width: 100%; height: auto; display: block; border: 1px solid #cbd5e1; border-radius: 10px; }}
     .legend {{ display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: 11px; color: #475569; }}
     .legend i {{ display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 5px; }}
+    .autopsy-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; font-size: 11.5px; }}
+    .autopsy-note {{ color: #334155; font-weight: 500; }}
     .empty {{ text-align: center; padding: 40px; color: #64748b; }}
     @media print {{ .btn {{ display: none; }} body {{ padding: 0; background: #fff; }} }}
   </style>
@@ -394,8 +529,306 @@ def generate_html_report(trades: list, config: dict) -> str:
     </div>
 
     {eq_block}
+    {spot_block}
     {"".join(cards_html)}
   </div>
 </body>
 </html>
 """
+
+
+def _find_entry_bar(trade: dict) -> dict | None:
+    bars = trade.get("chart_bars") or []
+    entry_time = str(trade.get("entry_time") or "")
+    entry_hm = entry_time.split(" ")[1][:5] if " " in entry_time else entry_time[:5]
+    for b in bars:
+        bt = str(b.get("time") or "")
+        if bt == entry_hm or entry_time.endswith(bt) or (entry_hm and entry_hm in bt):
+            return b
+    return None
+
+
+def _classify_mode(entry_reason: str) -> tuple[str, str, str]:
+    r = str(entry_reason or "")
+    ru = r.upper()
+    if "SQUEEZE" in ru:
+        return "SCALP · SQUEEZE IGNITION", "#d97706", "#fffbeb"
+    if "[SCALP]" in ru or "SCALP" in ru:
+        return "SCALP MODE (25/15)", "#7c3aed", "#f5f3ff"
+    if "[TREND]" in ru or "TREND" in ru:
+        return "TREND MODE (60pt + EMA9)", "#2563eb", "#eff6ff"
+    return "VWAP BREAKOUT", "#0f766e", "#f0fdfa"
+
+
+def generate_decision_journal_html(trades: list, config: dict, market_map: dict | None = None) -> str:
+    """
+    Generates a clean, print-ready A4 HTML journal focused exclusively on
+    HOW the algo made each trade decision (entry logic, Spot BOS, candle metrics,
+    risk sizing, exit management, and post-exit autopsy) for day-to-day study.
+    """
+    ordered = sorted(trades or [], key=lambda t: (str(t.get("entry_time") or ""), int(t.get("id") or 0)))
+    total_pnl = sum(float(t.get("pnl_rupees") or 0.0) for t in ordered)
+    total_pts = sum(float(t.get("pnl_points") or 0.0) for t in ordered)
+    wins = [t for t in ordered if float(t.get("pnl_rupees") or 0.0) > 0]
+    losses = [t for t in ordered if float(t.get("pnl_rupees") or 0.0) <= 0]
+    win_rate = (len(wins) / len(ordered) * 100.0) if ordered else 0.0
+
+    dates = sorted({str(t.get("entry_time") or "")[:10] for t in ordered if str(t.get("entry_time") or "")[:10]})
+    if len(dates) == 1:
+        date_span = dates[0]
+    elif len(dates) > 1:
+        date_span = f"{dates[0]} to {dates[-1]} ({len(dates)} days)"
+    else:
+        date_span = (market_map or {}).get("date") or datetime.now().strftime("%Y-%m-%d")
+
+    mm = market_map or {}
+    regime_html = ""
+    if mm:
+        levels = []
+        if mm.get("pdh") is not None:
+            levels.append(f"PDH: <strong>{float(mm['pdh']):,.1f}</strong>")
+        if mm.get("pdl") is not None:
+            levels.append(f"PDL: <strong>{float(mm['pdl']):,.1f}</strong>")
+        if mm.get("orh") is not None:
+            levels.append(f"ORH: <strong>{float(mm['orh']):,.1f}</strong>")
+        if mm.get("orl") is not None:
+            levels.append(f"ORL: <strong>{float(mm['orl']):,.1f}</strong>")
+        if mm.get("day_range") is not None:
+            levels.append(f"Spot Range: <strong>{float(mm['day_range']):.1f} pts</strong>")
+        regime_html = f"""
+        <div class="regime-bar">
+          <div class="regime-title">Market Context ({html.escape(str(mm.get('date') or date_span))}) · <span class="regime-pill">{html.escape(str(mm.get('regime_label') or 'SESSION'))}</span></div>
+          <div class="regime-levels">{' &nbsp;|&nbsp; '.join(levels)}</div>
+          <div class="regime-note">{html.escape(str(mm.get('summary') or mm.get('diagnosis') or ''))}</div>
+        </div>
+        """
+
+    trade_blocks = []
+    if not ordered:
+        trade_blocks.append("""
+        <div class="empty-box">
+          <strong>No trades recorded for this session.</strong><br/>
+          The algo stayed flat because no candle passed all entry filters (09:27–15:00 IST, Strong Green above VWAP, Spot 5-Bar BOS, ADX/Volume or Squeeze Ignition, and risk caps).
+        </div>
+        """)
+    else:
+        # Group by trading day so multi-day studies are cleanly separated
+        current_day = None
+        for idx, t in enumerate(ordered, 1):
+            et = str(t.get("entry_time") or "")
+            xt = str(t.get("exit_time") or "")
+            day_str = et[:10] if len(et) >= 10 else date_span
+            et_hm = et.split(" ")[1][:5] if " " in et else et
+            xt_hm = xt.split(" ")[1][:5] if " " in xt else xt
+
+            if day_str != current_day:
+                current_day = day_str
+                day_trades = [x for x in ordered if str(x.get("entry_time") or "")[:10] == day_str]
+                day_pnl = sum(float(x.get("pnl_rupees") or 0.0) for x in day_trades)
+                day_pts = sum(float(x.get("pnl_points") or 0.0) for x in day_trades)
+                day_cls = "pos" if day_pnl >= 0 else "neg"
+                trade_blocks.append(f"""
+                <div class="day-divider">
+                  <span>Session: {html.escape(day_str)} ({len(day_trades)} trade{'s' if len(day_trades) != 1 else ''})</span>
+                  <span class="mono {day_cls}">Day P&amp;L: {'+' if day_pts >= 0 else ''}{day_pts:.2f} pts ({'+' if day_pnl >= 0 else ''}₹{day_pnl:,.2f})</span>
+                </div>
+                """)
+
+            ep = float(t.get("entry_price") or 0.0)
+            xp = float(t.get("exit_price") or 0.0)
+            sl = t.get("sl")
+            tgt = t.get("target")
+            qty = int(t.get("quantity") or 65)
+            pts = float(t.get("pnl_points") or 0.0)
+            rupees = float(t.get("pnl_rupees") or 0.0)
+            is_win = rupees > 0
+            risk_pts = round(ep - float(sl), 2) if sl is not None else 0.0
+            reward_pts = round(float(tgt) - ep, 2) if tgt is not None else 0.0
+            rr_str = f"1:{(reward_pts / risk_pts):.2f}" if risk_pts > 0 and reward_pts > 0 else "—"
+
+            mode_label, mode_col, mode_bg = _classify_mode(t.get("entry_reason", ""))
+            spot_ctx = t.get("spot_context") or {}
+            autopsy = t.get("autopsy") or {}
+            entry_bar = _find_entry_bar(t)
+
+            # Entry candle telemetry
+            candle_facts = []
+            if entry_bar:
+                o = float(entry_bar.get("open") or 0)
+                h = float(entry_bar.get("high") or 0)
+                l = float(entry_bar.get("low") or 0)
+                c = float(entry_bar.get("close") or 0)
+                vw = entry_bar.get("vwap")
+                e3 = entry_bar.get("ema3")
+                e9 = entry_bar.get("ema9")
+                e20 = entry_bar.get("ema20")
+                rng = max(h - l, 0.01)
+                body_pct = abs(c - o) / rng * 100.0
+                upper_wick_pct = max(0.0, h - max(o, c)) / rng * 100.0
+                candle_facts.append(f"3m Candle OHLC: <strong>{o:.2f} / {h:.2f} / {l:.2f} / {c:.2f}</strong> (Body {body_pct:.0f}%, Upper Wick {upper_wick_pct:.0f}%)")
+                if vw is not None:
+                    vw_diff = c - float(vw)
+                    candle_facts.append(f"VWAP: <strong>₹{float(vw):.2f}</strong> (Entry <strong>{vw_diff:+.2f} pts</strong> above VWAP)")
+                if e3 is not None and e9 is not None and e20 is not None:
+                    aligned = "Aligned (3 > 9 > 20)" if (float(e3) > float(e9) > float(e20)) else "Mixed"
+                    candle_facts.append(f"EMAs: 3=<strong>{float(e3):.1f}</strong>, 9=<strong>{float(e9):.1f}</strong>, 20=<strong>{float(e20):.1f}</strong> ({aligned})")
+                if entry_bar.get("volume") is not None:
+                    candle_facts.append(f"Bar Volume: <strong>{int(float(entry_bar['volume'])):,}</strong>")
+            if not candle_facts:
+                candle_facts.append(f"Filled at <strong>₹{ep:.2f}</strong> (Qty {qty}) — SL ₹{sl} / Target ₹{tgt}")
+
+            # Spot confirmation summary
+            bos_ok = spot_ctx.get("bos_ok", True)
+            bos_badge = '<span class="pill-ok">Spot 5-Bar BOS: CONFIRMED</span>' if bos_ok else '<span class="pill-warn">Spot BOS: Not Required / Bypassed</span>'
+            near_lvl = spot_ctx.get("near_level")
+            near_txt = f" · Spot Structure: <strong>{html.escape(str(near_lvl))}</strong>" if near_lvl else " · Clean Spot space (no immediate PDH/PDL/ORH/ORL rejection)"
+
+            # Autopsy summary
+            aut_tag = str(autopsy.get("tag") or ("CLEAN CAPTURE" if is_win else "STOPPED OUT"))
+            aut_note = str(autopsy.get("note") or "")
+            aut_cls = "pill-ok" if aut_tag in ("CLEAN CAPTURE", "GOOD CAPITAL SAVE") else "pill-warn"
+
+            # Plain-English study lesson
+            if aut_tag == "GOOD CAPITAL SAVE":
+                lesson = "SL did its job — price continued falling after exit. Keep respecting this stop without widening."
+            elif aut_tag == "TIGHT-SL WHIPSAW":
+                lesson = "Option reversed higher after SL hit — check if entry was slightly chased above VWAP or if Spot had a liquidity sweep."
+            elif aut_tag == "EARLY EXIT / LEFT MONEY":
+                lesson = "Strong momentum continued after fixed target — ideal candidate for 2-Lot Partial Booking (Lot 1 at +25, Lot 2 trailing EMA 9)."
+            else:
+                lesson = "Clean rule-based execution — entry trigger, Spot BOS confirmation, and exit timing aligned well."
+
+            trade_blocks.append(f"""
+            <div class="trade-card {'win-card' if is_win else 'loss-card'}">
+              <div class="trade-head">
+                <div class="th-left">
+                  <span class="trade-num">#{idx}</span>
+                  <span class="trade-sym">{html.escape(str(t.get('instrument') or 'NIFTY OPT'))}</span>
+                  <span class="mode-pill" style="color:{mode_col};background:{mode_bg};border-color:{mode_col}44;">{mode_label}</span>
+                  <span class="time-pill mono">{html.escape(et_hm)} &rarr; {html.escape(xt_hm)} IST</span>
+                </div>
+                <div class="th-right mono {'pos' if is_win else 'neg'}">
+                  {'+' if pts >= 0 else ''}{pts:.2f} pts &nbsp;|&nbsp; {'+' if rupees >= 0 else ''}₹{rupees:,.2f}
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div class="step-box">
+                  <div class="step-title">1. WHY THE ALGO ENTERED</div>
+                  <div class="trigger-line"><strong>Trigger:</strong> {html.escape(str(t.get('entry_reason') or 'VWAP Breakout'))}</div>
+                  <ul>
+                    {''.join(f'<li>{item}</li>' for item in candle_facts)}
+                    <li>{bos_badge}{near_txt}</li>
+                  </ul>
+                </div>
+
+                <div class="step-box">
+                  <div class="step-title">2. RISK SIZING &amp; EXIT DECISION</div>
+                  <div class="kv-row mono">
+                    <span>Entry: <strong>₹{ep:.2f}</strong></span>
+                    <span>SL: <strong class="neg">₹{sl if sl is not None else '—'}</strong> (-{risk_pts:.1f} pt)</span>
+                    <span>Target: <strong class="pos">₹{tgt if tgt is not None else '—'}</strong> (+{reward_pts:.1f} pt · {rr_str})</span>
+                  </div>
+                  <ul>
+                    <li><strong>Exit Action:</strong> Closed @ <strong>₹{xp:.2f}</strong> ({html.escape(xt_hm)}) via <strong>{html.escape(str(t.get('exit_reason') or 'Exit'))}</strong></li>
+                    <li><strong>Post-Exit Autopsy:</strong> <span class="{aut_cls}">{html.escape(aut_tag)}</span> {html.escape(aut_note)}</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="lesson-bar">
+                <strong>Study Takeaway:</strong> {html.escape(lesson)}
+              </div>
+            </div>
+            """)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Algo Trade Decision Journal — {html.escape(date_span)}</title>
+  <style>
+    @page {{ size: A4; margin: 10mm 11mm 10mm 11mm; }}
+    * {{ box-sizing: border-box; }}
+    body {{ font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; color: #0f172a; margin: 0; font-size: 9.8px; line-height: 1.4; }}
+    .mono {{ font-family: Consolas, 'JetBrains Mono', monospace; }}
+    .pos {{ color: #15803d; font-weight: 700; }}
+    .neg {{ color: #be123c; font-weight: 700; }}
+
+    .header {{ background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); color: #f8fafc; padding: 12px 16px; border-radius: 8px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }}
+    .header h1 {{ margin: 0; font-size: 16px; letter-spacing: -0.2px; }}
+    .header .sub {{ margin-top: 3px; color: #94a3b8; font-size: 9.5px; }}
+    .header .meta-right {{ text-align: right; font-size: 9.2px; color: #cbd5e1; }}
+
+    .kpi-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin-bottom: 9px; }}
+    .kpi {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 9px; background: #f8fafc; }}
+    .kpi span {{ display: block; font-size: 8.4px; text-transform: uppercase; color: #64748b; font-weight: 700; }}
+    .kpi strong {{ display: block; font-size: 13.5px; margin-top: 1px; font-family: Consolas, monospace; color: #0f172a; }}
+
+    .regime-bar {{ border: 1px solid #cbd5e1; border-left: 4px solid #2563eb; background: #f8fafc; border-radius: 6px; padding: 7px 10px; margin-bottom: 10px; }}
+    .regime-title {{ font-weight: 700; font-size: 10.2px; color: #0f172a; }}
+    .regime-pill {{ display: inline-block; padding: 1px 7px; border-radius: 999px; background: #dbeafe; color: #1d4ed8; font-size: 8.8px; font-weight: 700; }}
+    .regime-levels {{ margin-top: 3px; font-size: 9.3px; color: #334155; }}
+    .regime-note {{ margin-top: 2px; font-size: 9px; color: #475569; }}
+
+    .day-divider {{ display: flex; justify-content: space-between; align-items: center; background: #e2e8f0; color: #0f172a; font-weight: 700; font-size: 10px; padding: 5px 10px; border-radius: 5px; margin: 10px 0 7px 0; page-break-after: avoid; }}
+
+    .trade-card {{ border: 1px solid #cbd5e1; border-radius: 7px; padding: 9px 11px; margin-bottom: 9px; background: #ffffff; page-break-inside: avoid; }}
+    .win-card {{ border-left: 4px solid #16a34a; }}
+    .loss-card {{ border-left: 4px solid #e11d48; }}
+
+    .trade-head {{ display: flex; justify-content: space-between; align-items: center; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; margin-bottom: 7px; gap: 8px; flex-wrap: wrap; }}
+    .th-left {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+    .trade-num {{ background: #0f172a; color: #ffffff; font-weight: 700; font-size: 9px; padding: 1px 6px; border-radius: 4px; }}
+    .trade-sym {{ font-weight: 800; font-size: 11px; color: #0f172a; }}
+    .mode-pill {{ font-size: 8.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; border: 1px solid; }}
+    .time-pill {{ font-size: 9px; color: #475569; background: #f1f5f9; padding: 1px 6px; border-radius: 4px; }}
+    .th-right {{ font-size: 11px; }}
+
+    .grid-2 {{ display: grid; grid-template-columns: 1.15fr 1fr; gap: 8px; }}
+    .step-box {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px; padding: 7px 9px; }}
+    .step-title {{ font-size: 8.6px; font-weight: 800; color: #1e3a8a; letter-spacing: 0.3px; margin-bottom: 4px; }}
+    .trigger-line {{ font-size: 9.3px; color: #0f172a; margin-bottom: 4px; }}
+    .kv-row {{ display: flex; flex-wrap: wrap; gap: 8px; font-size: 9.2px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 4px; padding: 4px 6px; margin-bottom: 5px; }}
+    ul {{ margin: 0 0 0 14px; padding: 0; }}
+    li {{ margin-bottom: 2.5px; font-size: 9.2px; color: #1e293b; }}
+
+    .pill-ok {{ display: inline-block; padding: 1px 6px; border-radius: 4px; background: #dcfce7; color: #166534; font-weight: 700; font-size: 8.4px; }}
+    .pill-warn {{ display: inline-block; padding: 1px 6px; border-radius: 4px; background: #fef3c7; color: #92400e; font-weight: 700; font-size: 8.4px; }}
+
+    .lesson-bar {{ margin-top: 6px; padding: 5px 8px; border-radius: 4px; background: #f0fdf4; border: 1px solid #bbf7d0; font-size: 9.1px; color: #14532d; }}
+    .loss-card .lesson-bar {{ background: #fff1f2; border-color: #fecdd3; color: #881337; }}
+
+    .empty-box {{ border: 1px dashed #94a3b8; border-radius: 8px; padding: 18px; text-align: center; color: #475569; background: #f8fafc; margin: 14px 0; }}
+    .footer {{ margin-top: 12px; padding-top: 6px; border-top: 1px solid #cbd5e1; font-size: 8.6px; color: #64748b; text-align: center; }}
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>Algo Trade Decision Journal</h1>
+      <div class="sub">How the Engine Decided Every Entry, Risk Cap &amp; Exit &middot; {html.escape(str(config.get('exit_mode', 'Combined')))}</div>
+    </div>
+    <div class="meta-right mono">
+      <div><strong>Session:</strong> {html.escape(date_span)}</div>
+      <div>Generated: {datetime.now().strftime('%d %b %Y %H:%M IST')}</div>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><span>Trades Studied</span><strong>{len(ordered)} ({len(wins)}W / {len(losses)}L)</strong></div>
+    <div class="kpi"><span>Accuracy</span><strong>{win_rate:.1f}%</strong></div>
+    <div class="kpi"><span>Net Points</span><strong class="{'pos' if total_pts >= 0 else 'neg'}">{'+' if total_pts >= 0 else ''}{total_pts:.2f} pts</strong></div>
+    <div class="kpi"><span>Gross P&amp;L</span><strong class="{'pos' if total_pnl >= 0 else 'neg'}">{'+' if total_pnl >= 0 else ''}₹{total_pnl:,.2f}</strong></div>
+  </div>
+
+  {regime_html}
+  {''.join(trade_blocks)}
+
+  <div class="footer">
+    Ravi VWAP Quant Terminal (v3.4) &middot; Day-to-Day Algo Decision Study Journal &middot; Spot 5-Bar BOS + Squeeze Ignition + 2-SL Lockout
+  </div>
+</body>
+</html>
+"""
+

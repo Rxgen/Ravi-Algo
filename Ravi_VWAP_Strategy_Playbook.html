@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Ravi VWAP Strategy Playbook v3.4</title>
+  <style>
+    @page { size: A4; margin: 10mm 11mm 10mm 11mm; }
+    * { box-sizing: border-box; }
+    body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; color: #0f172a; margin: 0; font-size: 9.8px; line-height: 1.38; }
+    .header { background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); color: #f8fafc; padding: 12px 16px; border-radius: 8px; margin-bottom: 10px; }
+    .header h1 { margin: 0; font-size: 17px; letter-spacing: -0.3px; }
+    .header .sub { margin-top: 2px; color: #94a3b8; font-size: 9.8px; }
+    .badge-row { margin-top: 7px; display: flex; gap: 6px; flex-wrap: wrap; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 9px; font-weight: 700; }
+    .b-green { background: #10b981; color: #052e16; }
+    .b-blue { background: #38bdf8; color: #082f49; }
+    .b-amber { background: #fbbf24; color: #451a03; }
+    h2 { font-size: 12px; color: #0f172a; border-bottom: 1.5px solid #2563eb; padding-bottom: 2px; margin: 10px 0 6px 0; page-break-after: avoid; }
+    h3 { font-size: 10.8px; color: #1e3a8a; margin: 6px 0 3px 0; page-break-after: avoid; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin-bottom: 10px; }
+    .kpi { border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 9px; background: #f8fafc; }
+    .kpi span { display: block; font-size: 8.5px; text-transform: uppercase; color: #64748b; font-weight: 700; }
+    .kpi strong { display: block; font-size: 13.5px; margin-top: 1px; font-family: Consolas, monospace; color: #0f172a; }
+    .kpi strong.pos { color: #15803d; }
+    .kpi strong.neg { color: #be123c; }
+    table { width: 100%; border-collapse: collapse; margin: 5px 0 8px 0; font-size: 9.3px; }
+    th, td { border: 1px solid #cbd5e1; padding: 3.8px 6px; text-align: left; }
+    th { background: #f1f5f9; color: #334155; font-weight: 700; font-size: 8.7px; text-transform: uppercase; }
+    .num { font-family: Consolas, monospace; text-align: right; }
+    .pos { color: #15803d; font-weight: 700; }
+    .neg { color: #be123c; font-weight: 700; }
+    .box { border: 1px solid #cbd5e1; border-left: 4px solid #2563eb; background: #f8fafc; border-radius: 6px; padding: 7px 10px; margin: 5px 0; page-break-inside: avoid; }
+    .box-green { border-left-color: #16a34a; background: #f0fdf4; }
+    .box-amber { border-left-color: #d97706; background: #fffbeb; }
+    ul, ol { margin: 3px 0 5px 16px; padding: 0; }
+    li { margin-bottom: 2px; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .page-break { page-break-before: always; }
+    .footer { margin-top: 10px; padding-top: 6px; border-top: 1px solid #cbd5e1; font-size: 8.8px; color: #64748b; text-align: center; }
+  </style>
+</head>
+<body>
+
+  <div class="header">
+    <h1>Ravi VWAP + Spot SMC Option Strategy Playbook (v3.4)</h1>
+    <div class="sub">Alice Blue 3-Minute NIFTY Option Engine · Verified Real-Market Scorecard, Manual Checklist &amp; Multi-Lot Scaling Guide</div>
+    <div class="badge-row">
+      <span class="badge b-green">Combined Mode: Trend (ADX &ge; 23) + Aligned Scalp (25/15)</span>
+      <span class="badge b-blue">Spot 5-Bar BOS Trap Filter</span>
+      <span class="badge b-amber">Squeeze Ignition + 2-SL Daily Lockout</span>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><span>10-Day Gross P&amp;L (1 Lot)</span><strong class="pos">+₹10,211.50</strong></div>
+    <div class="kpi"><span>Est. Net Take-Home</span><strong class="pos">+₹9,071.50</strong></div>
+    <div class="kpi"><span>Accuracy / Profit Factor</span><strong>57.9% · PF 1.93</strong></div>
+    <div class="kpi"><span>Max Drawdown / Days</span><strong class="neg">-₹3,354 · 6G/3R/1F</strong></div>
+  </div>
+
+  <h2>1. Exact Strategy Rules (How the Algo Decides Every 3-Min Candle)</h2>
+  <div class="box">
+    <strong>Shared Guardrails (Must Pass Before Any Entry):</strong>
+    <ul>
+      <li><strong>Session Window:</strong> Entries allowed <strong>09:27 – 15:00 IST</strong> (skips opening 12-min noise). Auto square-off at <strong>15:24 IST</strong>.</li>
+      <li><strong>Daily Protection:</strong> Max <strong>3 trades/day</strong> and automatic <strong>Lockout after 2 SL hits</strong>.</li>
+      <li><strong>Strong Green Candle Above VWAP:</strong> Close &gt; Open, Close &gt; VWAP, Body &ge; 45% of candle range, Upper Wick &le; 35%, &ge; 60% of body above VWAP.</li>
+      <li><strong>Spot 5-Bar BOS (Failed-Breakout Filter):</strong> NIFTY 50 Spot's 3m candle must close above its prior 5-bar high (for CE) or below its prior 5-bar low (for PE).</li>
+      <li><strong>Re-Arm Rule:</strong> After a trade, price must touch EMA 9 or close below VWAP before a fresh entry triggers (prevents chasing).</li>
+    </ul>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Mode / Leg</th>
+        <th>Exact Trigger Conditions</th>
+        <th>Stop Loss</th>
+        <th>Target &amp; Trailing Exit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>[TREND] Leg</strong><br/>Big Rally Mode</td>
+        <td>Vol &ge; 1.3x, <strong>ADX &ge; 23</strong> (+DI &gt; -DI), confirmed below-VWAP pivot swing (risk &le; 40 pts), entry &le; VWAP + 30 pts.</td>
+        <td>Below-VWAP Swing Low &minus; 1 pt (max 40 pts)</td>
+        <td><strong>+60 pt Target</strong>. Moves SL to <strong>BE+2</strong> at +25 gain; exits on close below <strong>EMA 9</strong> after +35 gain.</td>
+      </tr>
+      <tr>
+        <td><strong>[SCALP] Leg</strong><br/>Momentum / Squeeze</td>
+        <td>Full stack <strong>EMA 3 &gt; EMA 9 &gt; EMA 20</strong>, rising EMA 20, entry &le; VWAP + 25 pts, AND either (Vol &ge; 1.3x + ADX &ge; 20) OR <strong>Squeeze Ignition</strong> (Vol &ge; 2.0x, +DI &ge; 32 &amp; &ge; 2.5&times;-DI, ADX &ge; 14).</td>
+        <td>Tight fixed <strong>-15 pts</strong> (-₹975 / lot)</td>
+        <td>Quick fixed <strong>+25 pt Target</strong> (+₹1,625 / lot, 1.67:1 R:R).</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>2. Live Case Study: Monday, 07 Dec 2026 (How Traps Were Skipped &amp; Breakouts Caught)</h2>
+  <ul>
+    <li><strong>09:33 &amp; 10:12 (Failed Breakouts Blocked):</strong> 25800 CE and 25700 PE both flashed green candles, but NIFTY Spot was stuck inside a 119 pt range under PDH (25,803) and above ORL (25,688) with <em>no 5-bar Spot BOS</em>. Both traps were skipped, saving <strong>-₹2,772.25</strong>.</li>
+    <li><strong>12:15 → 12:21 ([TREND] Capital Protection):</strong> Spot broke 5-bar low (25,711). Entered 25700 PE @ ₹85.20; price surged +25+ pts, locking <strong>BE+2 (₹87.20)</strong>, exiting for <strong>+₹130.00</strong> before the option later crashed -55 pts.</li>
+    <li><strong>14:48 → 14:57 ([SCALP] Squeeze Ignition):</strong> After 2 hours of flat consolidation (ADX decayed to 8.7), Spot broke out (25,781.5) and 25800 CE exploded on <strong>Vol 4.55x</strong> with <strong>+DI 47.6 vs -DI 7.9</strong>. Entered @ ₹106.90 (SL ₹91.90) → hit <strong>Target ₹131.90 (+25 pts / +₹1,625.00)</strong> at 14:57.</li>
+  </ul>
+
+  <h2>3. Verified 10-Day Real Alice Blue Scorecard (23 Nov → 07 Dec 2026 · 1 Lot = 65 Qty)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Date</th>
+        <th>Market Regime (Spot Range)</th>
+        <th>W / L</th>
+        <th class="num">Points</th>
+        <th class="num">Day P&amp;L (₹)</th>
+        <th class="num">Running Total (₹)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>2026-11-23 (Mon)</td><td>TRENDING RALLY (649 pt)</td><td>0W / 0L</td><td class="num">+0.00</td><td class="num">₹0.00</td><td class="num">₹0.00</td></tr>
+      <tr><td>2026-11-25 (Wed)</td><td>TRENDING RALLY (333 pt)</td><td>2W / 0L</td><td class="num pos">+85.00</td><td class="num pos">+₹5,525.00</td><td class="num pos">+₹5,525.00</td></tr>
+      <tr><td>2026-11-26 (Thu)</td><td>TWO-WAY WHIPSAW (241 pt)</td><td>2W / 1L</td><td class="num pos">+15.00</td><td class="num pos">+₹975.00</td><td class="num pos">+₹6,500.00</td></tr>
+      <tr><td>2026-11-27 (Fri)</td><td>TRENDING RALLY (343 pt)</td><td>0W / 1L</td><td class="num neg">-34.45</td><td class="num neg">-₹2,239.25</td><td class="num pos">+₹4,260.75</td></tr>
+      <tr><td>2026-11-30 (Mon)</td><td>TRENDING RALLY (257 pt)</td><td>2W / 1L</td><td class="num pos">+70.00</td><td class="num pos">+₹4,550.00</td><td class="num pos">+₹8,810.75</td></tr>
+      <tr><td>2026-12-01 (Tue)</td><td>CONSOLIDATION (213 pt)</td><td>1W / 2L</td><td class="num neg">-28.00</td><td class="num neg">-₹1,820.00</td><td class="num pos">+₹6,990.75</td></tr>
+      <tr><td>2026-12-02 (Wed)</td><td>TRENDING RALLY (277 pt)</td><td>1W / 1L</td><td class="num pos">+36.85</td><td class="num pos">+₹2,395.25</td><td class="num pos">+₹9,386.00</td></tr>
+      <tr><td>2026-12-03 (Thu)</td><td>TRENDING RALLY (339 pt)</td><td>1W / 1L</td><td class="num pos">+22.30</td><td class="num pos">+₹1,449.50</td><td class="num pos">+₹10,835.50</td></tr>
+      <tr><td>2026-12-04 (Fri)</td><td>TWO-WAY WHIPSAW (346 pt)</td><td>0W / 1L</td><td class="num neg">-36.60</td><td class="num neg">-₹2,379.00</td><td class="num pos">+₹8,456.50</td></tr>
+      <tr><td>2026-12-07 (Mon)</td><td>CONSOLIDATION (119 pt)</td><td>2W / 0L</td><td class="num pos">+27.00</td><td class="num pos">+₹1,755.00</td><td class="num pos">+₹10,211.50</td></tr>
+      <tr style="background:#f1f5f9;font-weight:700;">
+        <td colspan="2">TOTAL (10 Sessions · Est. Charges ₹1,140 @ ₹60/trade)</td>
+        <td>11W / 8L (57.9%)</td>
+        <td class="num pos">+157.10</td>
+        <td class="num pos">+₹10,211.50</td>
+        <td class="num pos">Net: +₹9,071.50</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="page-break"></div>
+
+  <h2>4. How to Be Much More Profitable Trading 2 Lots or 3 Lots (Partial Booking)</h2>
+  <p>With <strong>1 lot (65 qty)</strong>, you face a hard choice: either exit at +25 pts (missing a +46 to +120 pt runner) or trail tightly (getting shaken out on a normal pullback). Trading <strong>2 or 3 lots</strong> removes that tradeoff using <strong>Partial Booking</strong>:</p>
+
+  <div class="two-col">
+    <div class="box box-green">
+      <h3>2-Lot Blueprint (130 Qty · Safe Capital: ₹70,000)</h3>
+      <ul>
+        <li><strong>Lot 1 (65 qty) — Cash-Flow Lock:</strong> Book guaranteed profit at <strong>+25 pts (+₹1,625)</strong>. Immediately move Lot 2's SL to <strong>Breakeven + 2</strong>. Trade is now 100% risk-free!</li>
+        <li><strong>Lot 2 (65 qty) — Momentum Runner:</strong> Remove fixed target ceiling; trail using <strong>3m Close &lt; EMA 9</strong> (or EMA 20 once gain &gt; +50 pts).</li>
+        <li><strong>Max Risk per Trade:</strong> -₹1,950 (Scalp 15 pt) / -₹3,250–₹4,500 (Trend 25–35 pt).</li>
+        <li><strong>Why It Beats 1 Lot:</strong> On 07 Dec 25800 CE (106.90 → 153.00 → 136.75), Lot 1 banks +25 (+₹1,625) and Lot 2 rides above EMA 9 to ~+30–40 pts (+₹1,950–₹2,600) instead of exiting everything at +25!</li>
+      </ul>
+    </div>
+
+    <div class="box box-amber">
+      <h3>3-Lot Blueprint (195 Qty · Safe Capital: ₹1,05,000)</h3>
+      <ul>
+        <li><strong>Lot 1 (65 qty) — Quick Base (+25 pts):</strong> Banks +₹1,625 and locks BE+2 on Lots 2 &amp; 3.</li>
+        <li><strong>Lot 2 (65 qty) — Core Swing (+55 to +60 pts):</strong> Captures standard trend legs (+₹3,575–₹3,900) before late-day reversals.</li>
+        <li><strong>Lot 3 (65 qty) — Uncapped Runner (EMA 20 Trail):</strong> Stays in as long as 3m candles stay above EMA 20 — captures rare +80 to +150 pt expiry/rally days (+₹5,200–₹9,750 on 1 lot alone!).</li>
+        <li><strong>Daily Risk Cap:</strong> Strict <strong>2-SL Daily Lockout</strong> (never risk &gt; 6–8% of capital in a single day).</li>
+      </ul>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Lot Size</th>
+        <th>Qty</th>
+        <th>Recommended Capital</th>
+        <th>Scalp SL (15 pt)</th>
+        <th>2-Week Est. Net (Baseline)</th>
+        <th>Extra Edge From Partial-Booking Runner</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>1 Lot</strong></td><td>65</td><td>₹35,000</td><td>-₹975</td><td class="pos">+₹9,071</td><td>Fixed exit (no split possible)</td></tr>
+      <tr><td><strong>2 Lots</strong></td><td>130</td><td>₹70,000</td><td>-₹1,950</td><td class="pos">+₹18,140+</td><td>Lot 2 rides +40 to +120 pt rallies risk-free after +25</td></tr>
+      <tr><td><strong>3 Lots</strong></td><td>195</td><td>₹1,05,000</td><td>-₹2,925</td><td class="pos">+₹27,210+</td><td>Lot 3 uncapped EMA 20 runner catches monster days</td></tr>
+    </tbody>
+  </table>
+
+  <div class="box">
+    <strong>Golden Scaling Rule (Do Not Skip):</strong> Trade <strong>1 lot only</strong> until you finish <strong>2–3 green weeks in live Paper/Real trading</strong>. Only add Lot 2 once your realized net profit covers at least <strong>3&times; Max Drawdown (~₹10,000/lot)</strong>. Never double lot size after a losing day.
+  </div>
+
+  <h2>5. Future Improvements (As You Feed 2–3 Months of Data &amp; Prepare for Live)</h2>
+  <ol>
+    <li><strong>2–3 Month Expired-Option Backtest (60+ Sessions):</strong> Once you share 2–3 months of 1-min expired NIFTY option + Spot CSVs (from Breeze, Upstox, Dhan, or weekly Tuesday archives), we will tune ADX, Squeeze Ignition, and SL caps across 100+ trades for statistical certainty.</li>
+    <li><strong>Live Dynamic ATM/ITM Execution Loop + SQLite DB:</strong> Upgrade <code>START ALGO</code> (<code>_process_cycle</code>) to run the exact same Dynamic ATM/ITM + Spot 5-Bar BOS + Multi-Lot Partial Booking logic live, saving every trade and candle to SQLite on AWS Mumbai (<code>ap-south-1</code>).</li>
+    <li><strong>Automated Multi-Lot Partial Booking:</strong> Add built-in 2-Lot / 3-Lot split exits inside <code>strategy.py</code> so Lot 1 exits automatically at +25 while Lot 2/3 trail EMA 9 / EMA 20 with BE+2 protection.</li>
+    <li><strong>Consolidation Box Breakout Detector:</strong> Explicitly measure 3–6 bar tight ranges above VWAP so SL anchors tightly under the Box Low (10–14 pts) instead of fixed 15 pts.</li>
+    <li><strong>Runaway Opening-Drive Rule (for 23 Nov-Style Days):</strong> Test an <code>ADX &ge; 35</code> EMA-9/20 pullback entry so non-stop 09:15 trend days that stay 40–70 pts above VWAP are still captured safely.</li>
+    <li><strong>Option Chain OI / Change-in-OI Wall Guard:</strong> Integrate live Call/Put OI walls so the algo automatically avoids buying CE into heavy fresh Call writing or switches to quick Scalp mode near Max Pain.</li>
+  </ol>
+
+  <h2>6. 5-Second Manual Verification Checklist</h2>
+  <div class="box box-green">
+    <strong>Before any manual or live entry, check these 5 items:</strong>
+    <ol>
+      <li><strong>Time &amp; Risk:</strong> Between 09:27–15:00 IST and fewer than 2 SLs hit today.</li>
+      <li><strong>Option Candle:</strong> Strong green 3m candle closing above Black VWAP (small upper wick).</li>
+      <li><strong>Spot Agrees:</strong> NIFTY 50 Spot closed above its last 5-bar high (CE) or below its last 5-bar low (PE).</li>
+      <li><strong>Buyer Strength:</strong> Volume &ge; 1.3x + ADX &ge; 20 (+DI &gt; -DI), OR Squeeze Ignition (Vol &ge; 2.0x, +DI &ge; 32 &amp; 2.5&times;-DI).</li>
+      <li><strong>Pick Mode:</strong> Below-VWAP swing (&le;40 pt) + ADX &ge; 23 → <strong>[TREND]</strong>; else EMA 3 &gt; 9 &gt; 20 + rising EMA 20 + &le;VWAP+25 → <strong>[SCALP]</strong>.</li>
+    </ol>
+  </div>
+
+  <div class="footer">
+    Ravi VWAP Quant Terminal (v3.4) · Generated 07 Dec 2026 · Backtest results are before slippage and for educational/forward-testing use.
+  </div>
+
+</body>
+</html>
