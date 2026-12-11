@@ -17,6 +17,8 @@ import numpy as np
 from strategy import RaviVWAPStrategy
 from alice_client import AliceClient
 from market_map import compute_spot_market_map, evaluate_spot_entry_context, evaluate_trade_autopsy
+from notifier import send_telegram_message, send_telegram_photo
+from report_generator import render_signal_chart_png
 
 IST = pytz.timezone('Asia/Kolkata')
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -37,6 +39,10 @@ class TradingEngine:
 
         self.config = {
             "paper_trading": True,
+            "signal_only": False,
+            "sound_alerts": True,
+            "telegram_bot_token": "",
+            "telegram_chat_id": "",
             "symbol": "NIFTY",
             "strike": 25850,
             "option_type": "CE",
@@ -52,7 +58,10 @@ class TradingEngine:
             "weekend_sim_mode": False,
             "max_daily_trades": 3,
             "max_daily_sl": 2,
-            "spot_bos_filter": True
+            "spot_bos_filter": True,
+            "spot_or_breakout_filter": True,
+            "entry_cutoff_hm": "13:30",
+            "max_option_price": 160.0
         }
         self.load_config()
 
@@ -73,6 +82,21 @@ class TradingEngine:
         self.loss_trades = 0
         self.last_market_map = {}
         self.last_weekly_scorecard = {}
+        self.signal_seq = 0
+        self.live_signal = {
+            "state": "IDLE",
+            "instrument": self.instrument_name,
+            "message": "Click START ALGO to scan live 3m candles and display real-time Entry / SL / Target alerts.",
+            "updated_at": datetime.now(IST).strftime("%H:%M:%S IST"),
+        }
+        self._last_be_notified_entry = None
+        self._live_day_str = None
+        self._live_day_trades = 0
+        self._live_day_sls = 0
+        self._live_strats = {}
+        self._live_inst_cache = {}
+        self._active_ckey = None
+        self._active_inst = None
 
         self.load_trades()
         self.load_market_map()
@@ -409,11 +433,14 @@ class TradingEngine:
                     continue
                 if lsz:
                     lot_size = lsz
-                odf = self.client.get_historical_candles(inst, from_dt=day_start, to_dt=day_end, interval="3")
+                odf = self.client.get_historical_candles(inst, from_dt=day_start - timedelta(days=4), to_dt=day_end, interval="3")
                 if odf.empty:
                     continue
                 strat = self._build_strategy(max_daily_override=99, max_sl_override=99)
                 odf = strat.calculate_indicators(odf)
+                odf = odf[odf["datetime"].dt.strftime("%Y-%m-%d") == chosen_day].reset_index(drop=True)
+                if odf.empty:
+                    continue
                 dt_map = {row["datetime"]: i for i, row in odf.iterrows()}
                 contracts[(stk, opt_t)] = {"df": odf, "strat": strat, "dt_map": dt_map, "sym": disp, "tsym": inst.name}
 
@@ -477,7 +504,11 @@ class TradingEngine:
                         portfolio_sls += 1
                     self.log_audit(f"[{time_hm}] EXIT {aentry['sym']} @ ₹{exit_price:.2f} | {ares['reason']} | P&L: ₹{rupees:+.2f} | {autopsy['tag']}", "TRADE")
                     active = None
-            elif len(new_trades) < max_daily and portfolio_sls < max_daily_sl:
+            elif len(new_trades) < max_daily and portfolio_sls < max_daily_sl and time_hm <= str(self.config.get("entry_cutoff_hm") or "15:00"):
+                use_or_break = bool(self.config.get("spot_or_breakout_filter", True))
+                max_opt_px = float(self.config.get("max_option_price") or 0.0)
+                orh_val = market_map.get("orh")
+                orl_val = market_map.get("orl")
                 candidates = [(atm, "CE"), (atm, "PE")]
                 if include_itm:
                     candidates.extend([(atm - 50, "CE"), (atm + 50, "PE")])
@@ -489,7 +520,17 @@ class TradingEngine:
                         if use_spot_bos and not spot_ctx["bos_ok"]:
                             cinfo["strat"]._clear_active_trade()
                             continue
+                        if use_or_break:
+                            if ckey[1] == "CE" and orh_val is not None and spot <= float(orh_val):
+                                cinfo["strat"]._clear_active_trade()
+                                continue
+                            if ckey[1] == "PE" and orl_val is not None and spot >= float(orl_val):
+                                cinfo["strat"]._clear_active_trade()
+                                continue
                         fill_price = float(cres["fill"])
+                        if max_opt_px > 0 and fill_price > max_opt_px:
+                            cinfo["strat"]._clear_active_trade()
+                            continue
                         self.current_ltp = fill_price
                         active = (ckey, {
                             "sym": cinfo["sym"],
@@ -846,26 +887,357 @@ class TradingEngine:
         except Exception as e:
             logger.warning(f"Live candle aggregation error: {e}")
 
-    def _process_cycle(self, now_ist: datetime):
-        df = pd.DataFrame()
-        if self.client.is_connected:
-            if not self.instrument:
-                self.resolve_instrument()
-            if self.instrument:
-                info = self.client.get_scrip_info(self.instrument)
-                if info:
-                    self._update_live_candle_buffer(info, now_ist)
-                from_dt = now_ist - timedelta(days=5)
-                hist_df = self.client.get_historical_candles(self.instrument, from_dt=from_dt, to_dt=now_ist, interval="3")
-                live_df = pd.DataFrame(self.live_bars) if self.live_bars else pd.DataFrame()
-                if not hist_df.empty and not live_df.empty:
-                    df = pd.concat([hist_df, live_df], ignore_index=True).drop_duplicates(subset=["datetime"], keep="last").sort_values("datetime").reset_index(drop=True)
-                elif not hist_df.empty:
-                    df = hist_df
-                elif not live_df.empty:
-                    df = live_df
+    def _make_live_strategy(self) -> RaviVWAPStrategy:
+        return RaviVWAPStrategy(
+            mode=self.config.get("entry_mode", "Signal close"),
+            exit_mode=self.config.get("exit_mode", "Combined: Trend (ADX>=23) + Aligned Scalp (25/15)"),
+            max_risk=float(self.config.get("max_risk", 40.0)),
+            min_vol_ratio=float(self.config.get("min_vol_ratio", 1.3)),
+            min_adx=float(self.config.get("min_adx", 20.0)),
+            allow_early=bool(self.config.get("allow_early", True)),
+            max_daily_trades=int(self.config.get("max_daily_trades", 3)),
+            max_daily_sl=int(self.config.get("max_daily_sl", 2)),
+        )
+
+    def _process_dynamic_live_cycle(self, now_ist: datetime):
+        """
+        Live Dynamic ATM/ITM CE + PE + Spot 5-Bar BOS engine.
+        Mirrors the verified 10-day backtester in real time, updating LTP every cycle
+        and evaluating closed 3-minute candles on ATM CE/PE & ITM-1 CE/PE.
+        """
+        from pya3 import Instrument
+
+        qty = int(self.config.get("lot_size", 65)) * int(self.config.get("lots", 1))
+        is_signal_only = bool(self.config.get("signal_only", False))
+        exec_mode = "SIGNAL" if is_signal_only else ("PAPER" if self.config["paper_trading"] else "LIVE")
+        use_spot_bos = bool(self.config.get("spot_bos_filter", True))
+        max_daily = int(self.config.get("max_daily_trades", 3))
+        max_daily_sl = int(self.config.get("max_daily_sl", 2))
+
+        # 1. Fast LTP refresh for any open position on every 10s cycle
+        if self.active_position and self._active_inst is not None:
+            info = self.client.get_scrip_info(self._active_inst)
+            if info:
+                try:
+                    ltp = float(info.get("LTP") or info.get("ltp") or self.current_ltp)
+                    if ltp > 0:
+                        self.current_ltp = ltp
+                        pts_now = round(ltp - float(self.active_position["entry_price"]), 2)
+                        rs_now = round(pts_now * int(self.active_position["quantity"]), 2)
+                        self.active_position["current_price"] = ltp
+                        self.active_position["unrealized_pnl"] = rs_now
+                        self.live_signal.update({
+                            "state": "ACTIVE",
+                            "current_ltp": round(ltp, 2),
+                            "live_pnl_pts": pts_now,
+                            "live_pnl_rupees": rs_now,
+                            "updated_at": now_ist.strftime("%H:%M:%S IST"),
+                        })
+                except Exception:
+                    pass
+
+        # 2. Fetch NIFTY 50 Spot 3m candles (5 days for accurate PDH/PDL/ORH/ORL)
+        idx_inst = Instrument(exchange="NSE", token=26000, symbol="NIFTY", name="Nifty 50", expiry="", lot_size=1)
+        spot_all = self.client.get_historical_candles(idx_inst, from_dt=now_ist - timedelta(days=5), to_dt=now_ist, interval="3", indices=True)
+        if spot_all.empty or len(spot_all) < 6:
+            return
+
+        spot_all["day_str"] = spot_all["datetime"].dt.strftime("%Y-%m-%d")
+        today_str = spot_all["day_str"].iloc[-1]
+        idx_df = spot_all[spot_all["day_str"] == today_str].reset_index(drop=True)
+        if idx_df.empty:
+            return
+
+        # Select the latest CLOSED 3-minute bar (avoid triggering on half-formed bar)
+        last_bar_dt = idx_df["datetime"].iloc[-1]
+        if now_ist < last_bar_dt + timedelta(minutes=3) and len(idx_df) >= 2:
+            spot_idx = len(idx_df) - 2
         else:
-            df = self._generate_simulated_candles(now_ist)
+            spot_idx = len(idx_df) - 1
+
+        closed_dt = idx_df["datetime"].iloc[spot_idx]
+        spot_price = float(idx_df["close"].iloc[spot_idx])
+        atm = int(round(spot_price / 50.0) * 50)
+
+        # Reset daily live trackers on a new trading day
+        if self._live_day_str != today_str:
+            self._live_day_str = today_str
+            self._live_day_trades = 0
+            self._live_day_sls = 0
+            self._live_strats = {}
+            self._live_inst_cache = {}
+            self.last_candle_time = None
+
+        # Only run full 4-contract evaluation when a new 3-minute bar closes
+        if self.last_candle_time == closed_dt:
+            return
+        self.last_candle_time = closed_dt
+
+        spot_days = sorted(spot_all["day_str"].unique())
+        prev_spot_df = spot_all[spot_all["day_str"] == spot_days[-2]].reset_index(drop=True) if len(spot_days) >= 2 else None
+        market_map = compute_spot_market_map(idx_df, prev_spot_df)
+        self.last_market_map = market_map
+        self.save_market_map()
+
+        candidates = [(atm, "CE"), (atm, "PE"), (atm - 50, "CE"), (atm + 50, "PE")]
+        scan_keys = list(candidates)
+        if self.active_position and self._active_ckey:
+            akey = self._active_ckey
+            if akey not in scan_keys:
+                scan_keys.insert(0, akey)
+
+        time_hm = closed_dt.strftime("%H:%M")
+
+        # Helper to fetch & hydrate a contract's 3m indicators + strategy state up to closed_dt
+        def _eval_contract(ckey):
+            stk, opt = ckey
+            cached = self._live_inst_cache.get(ckey)
+            if not cached:
+                inst, disp, _ = self.client.resolve_nfo_instrument("NIFTY", stk, opt)
+                if not inst:
+                    return None
+                cached = (inst, disp or f"NIFTY {stk} {opt}")
+                self._live_inst_cache[ckey] = cached
+            inst, disp = cached
+            cdf = self.client.get_historical_candles(inst, from_dt=now_ist - timedelta(days=4), to_dt=now_ist, interval="3")
+            if cdf.empty or len(cdf) < 5:
+                return None
+            cdf = cdf[cdf["datetime"] <= closed_dt].reset_index(drop=True)
+            if len(cdf) < 5:
+                return None
+
+            strat = self._live_strats.get(ckey)
+            if strat is None:
+                strat = self._make_live_strategy()
+                self._live_strats[ckey] = strat
+                # Warm up strategy on prior bars of today so swing pivots & re-arm state match backtester
+                cdf_calc = strat.calculate_indicators(cdf)
+                today_bars = cdf_calc[cdf_calc["datetime"].dt.strftime("%Y-%m-%d") == today_str]
+                if len(today_bars) > 1:
+                    for bi in today_bars.index[:-1]:
+                        if bi > 0:
+                            strat.evaluate_bar(cdf_calc.iloc[bi], cdf_calc.iloc[bi - 1], bi, cdf_calc)
+                    # Clear any simulated warm-up position unless this is our real active_position
+                    if not (self.active_position and self._active_ckey == ckey):
+                        strat._clear_active_trade()
+            else:
+                cdf_calc = strat.calculate_indicators(cdf)
+
+            bi = len(cdf_calc) - 1
+            res = strat.evaluate_bar(cdf_calc.iloc[bi], cdf_calc.iloc[bi - 1], bi, cdf_calc)
+            return {"inst": inst, "sym": disp, "df": cdf_calc, "strat": strat, "res": res}
+
+        # 3. If in an active position, manage SL trail & exit on its contract
+        if self.active_position and self._active_ckey:
+            akey = self._active_ckey
+            info = _eval_contract(akey)
+            if not info:
+                return
+            self.last_df = info["df"]
+            self.current_ltp = float(info["df"]["close"].iloc[-1])
+            ares = info["res"]
+
+            if ares.get("sl") is not None:
+                prev_sl = self.active_position.get("sl")
+                new_sl = ares["sl"]
+                self.active_position["sl"] = new_sl
+                if (
+                    prev_sl is not None
+                    and float(new_sl) > float(prev_sl)
+                    and float(new_sl) >= float(self.active_position["entry_price"])
+                    and self._last_be_notified_entry != self.active_position["entry_time"]
+                ):
+                    self._last_be_notified_entry = self.active_position["entry_time"]
+                    self._emit_signal_alert(
+                        state="ACTIVE",
+                        title="SL MOVED TO BREAKEVEN+2",
+                        instrument=info["sym"],
+                        entry_price=self.active_position["entry_price"],
+                        current_ltp=self.current_ltp,
+                        sl=new_sl,
+                        target=self.active_position["target"],
+                        reason="Trade gained +25 pts — SL trailed to BE+2 (Risk-Free!)",
+                        mode=exec_mode,
+                        entry_time=self.active_position["entry_time"],
+                    )
+
+            if ares["action"] in ("EXIT_SL", "EXIT_TARGET", "EXIT_TRAIL", "EXIT_VWAP_CLOSE", "EXIT_SESSION"):
+                exit_price = float(ares.get("fill", self.current_ltp))
+                pnl_pts = round(float(ares.get("pnl_points", exit_price - float(self.active_position["entry_price"]))), 2)
+                pnl_rupees = round(pnl_pts * int(self.active_position["quantity"]), 2)
+                exit_time_str = closed_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+                autopsy = evaluate_trade_autopsy(
+                    info["df"], exit_time_str, exit_price, pnl_pts, ares["reason"], self.active_position.get("spot_ctx")
+                )
+                trade_record = {
+                    "id": len(self.trades) + 1,
+                    "instrument": info["sym"],
+                    "entry_time": self.active_position["entry_time"],
+                    "exit_time": exit_time_str,
+                    "entry_price": self.active_position["entry_price"],
+                    "exit_price": exit_price,
+                    "sl": self.active_position.get("sl"),
+                    "target": self.active_position.get("target"),
+                    "entry_reason": self.active_position.get("entry_reason", "ENTRY"),
+                    "quantity": self.active_position["quantity"],
+                    "pnl_points": pnl_pts,
+                    "pnl_rupees": pnl_rupees,
+                    "exit_reason": ares["reason"],
+                    "mode": exec_mode,
+                    "spot_context": self.active_position.get("spot_ctx"),
+                    "autopsy": autopsy,
+                    "chart_bars": self._extract_chart_bars(info["df"], self.active_position["entry_time"], exit_time_str),
+                }
+
+                if (not is_signal_only) and (not self.config["paper_trading"]) and self.client.is_connected:
+                    self.client.place_order(info["inst"], action="SELL", price=0.0, qty=qty, order_type="MARKET")
+
+                self.trades.insert(0, trade_record)
+                self.save_trades()
+                self.recompute_metrics()
+                self._live_day_trades += 1
+                if pnl_pts <= 0:
+                    self._live_day_sls += 1
+
+                self._emit_signal_alert(
+                    state="EXITED",
+                    title=f"EXIT SIGNAL ({ares['reason']})",
+                    instrument=info["sym"],
+                    entry_price=self.active_position["entry_price"],
+                    current_ltp=exit_price,
+                    sl=self.active_position.get("sl"),
+                    target=self.active_position.get("target"),
+                    reason=f"{ares['reason']} | P&L: {pnl_pts:+.2f} pts (₹{pnl_rupees:+.2f})",
+                    mode=exec_mode,
+                    entry_time=self.active_position["entry_time"],
+                    pnl_pts=pnl_pts,
+                    pnl_rupees=pnl_rupees,
+                )
+                self.log_audit(f"[{exec_mode}] EXIT {info['sym']} @ ₹{exit_price:.2f} | {ares['reason']} | P&L: ₹{pnl_rupees:+.2f}", "TRADE")
+                self.active_position = None
+                self._active_ckey = None
+                self._active_inst = None
+            else:
+                pts_now = round(self.current_ltp - float(self.active_position["entry_price"]), 2)
+                rs_now = round(pts_now * int(self.active_position["quantity"]), 2)
+                self.active_position["current_price"] = self.current_ltp
+                self.active_position["unrealized_pnl"] = rs_now
+                self.live_signal.update({
+                    "state": "ACTIVE",
+                    "current_ltp": round(self.current_ltp, 2),
+                    "sl": self.active_position.get("sl"),
+                    "target": self.active_position.get("target"),
+                    "live_pnl_pts": pts_now,
+                    "live_pnl_rupees": rs_now,
+                    "updated_at": now_ist.strftime("%H:%M:%S IST"),
+                })
+            return
+
+        # 4. Flat: scan all 4 live ATM/ITM contracts for a Spot-BOS + ORH/ORL confirmed entry
+        entry_cutoff = str(self.config.get("entry_cutoff_hm") or "15:00")
+        use_or_break = bool(self.config.get("spot_or_breakout_filter", True))
+        max_opt_px = float(self.config.get("max_option_price") or 0.0)
+        orh_val = market_map.get("orh")
+        orl_val = market_map.get("orl")
+
+        if self._live_day_trades >= max_daily or self._live_day_sls >= max_daily_sl or time_hm > entry_cutoff:
+            lock_reason = (
+                f"Entry cutoff reached ({entry_cutoff} IST) — managing/flat for afternoon safety."
+                if time_hm > entry_cutoff
+                else f"Daily limit reached ({self._live_day_trades} trades, {self._live_day_sls} SLs) — staying flat."
+            )
+            self.live_signal = {
+                "state": "WATCHING",
+                "instrument": f"NIFTY Spot {spot_price:.1f} (ATM {atm})",
+                "message": lock_reason,
+                "updated_at": now_ist.strftime("%H:%M:%S IST"),
+            }
+            return
+
+        entered = False
+        for ckey in candidates:
+            info = _eval_contract(ckey)
+            if not info:
+                continue
+            cres = info["res"]
+            if cres["action"] in ("BUY_MARKET", "FILL"):
+                spot_ctx = evaluate_spot_entry_context(idx_df, spot_idx, ckey[1] == "CE", market_map)
+                if use_spot_bos and not spot_ctx["bos_ok"]:
+                    info["strat"]._clear_active_trade()
+                    self.log_audit(f"[{time_hm}] SKIPPED TRAP {info['sym']} — Spot 5-Bar BOS not confirmed (Spot {spot_price:.1f})", "STRATEGY")
+                    continue
+                if use_or_break:
+                    if ckey[1] == "CE" and orh_val is not None and spot_price <= float(orh_val):
+                        info["strat"]._clear_active_trade()
+                        self.log_audit(f"[{time_hm}] SKIPPED RANGE {info['sym']} — Spot {spot_price:.1f} <= ORH {orh_val}", "STRATEGY")
+                        continue
+                    if ckey[1] == "PE" and orl_val is not None and spot_price >= float(orl_val):
+                        info["strat"]._clear_active_trade()
+                        self.log_audit(f"[{time_hm}] SKIPPED RANGE {info['sym']} — Spot {spot_price:.1f} >= ORL {orl_val}", "STRATEGY")
+                        continue
+
+                fill_price = float(cres.get("fill", info["df"]["close"].iloc[-1]))
+                if max_opt_px > 0 and fill_price > max_opt_px:
+                    info["strat"]._clear_active_trade()
+                    self.log_audit(f"[{time_hm}] SKIPPED HIGH-PREMIUM {info['sym']} @ ₹{fill_price:.2f} (> ₹{max_opt_px:.0f})", "STRATEGY")
+                    continue
+                entry_ts = closed_dt.strftime("%Y-%m-%d %H:%M:%S")
+                self.instrument = info["inst"]
+                self.instrument_name = info["sym"]
+                self.current_ltp = fill_price
+                self.last_df = info["df"]
+                self._active_ckey = ckey
+                self._active_inst = info["inst"]
+                self.active_position = {
+                    "entry_time": entry_ts,
+                    "entry_price": fill_price,
+                    "current_price": fill_price,
+                    "sl": cres["sl"],
+                    "target": cres["target"],
+                    "entry_reason": f"{cres['reason']} (Spot {spot_price:.0f})",
+                    "spot_ctx": spot_ctx,
+                    "quantity": qty,
+                    "unrealized_pnl": 0.0,
+                    "mode": exec_mode,
+                }
+                self.active_pending_order = None
+
+                if (not is_signal_only) and (not self.config["paper_trading"]) and self.client.is_connected:
+                    self.client.place_order(info["inst"], action="BUY", price=fill_price, qty=qty, order_type="MARKET")
+
+                self._emit_signal_alert(
+                    state="ACTIVE",
+                    title="BUY SIGNAL TRIGGERED",
+                    instrument=info["sym"],
+                    entry_price=fill_price,
+                    current_ltp=fill_price,
+                    sl=cres["sl"],
+                    target=cres["target"],
+                    reason=f"{cres['reason']} · Spot {spot_price:.0f} (BOS Confirmed)",
+                    mode=exec_mode,
+                    entry_time=entry_ts,
+                )
+                self.log_audit(f"[{exec_mode}] [{time_hm}] NIFTY={spot_price:.1f} -> ENTRY {info['sym']} @ ₹{fill_price:.2f} | SL ₹{cres['sl']} | Tgt ₹{cres['target']}", "TRADE")
+                entered = True
+                break
+
+        if not entered:
+            regime = market_map.get("regime_label", "LIVE")
+            self.live_signal = {
+                "state": "WATCHING",
+                "instrument": f"NIFTY {spot_price:.1f} · ATM {atm} CE/PE",
+                "message": f"[{time_hm}] Scanning {atm} CE/PE & ITM {atm-50} CE / {atm+50} PE · Regime: {regime} · Spot 5-Bar BOS Active",
+                "updated_at": now_ist.strftime("%H:%M:%S IST"),
+            }
+            self.log_audit(f"[{time_hm}] Dynamic Scan: NIFTY={spot_price:.1f} | ATM {atm} CE/PE & ITM {atm-50}CE/{atm+50}PE | No entry", "STRATEGY")
+
+    def _process_cycle(self, now_ist: datetime):
+        if self.client.is_connected:
+            self._process_dynamic_live_cycle(now_ist)
+            return
+
+        df = self._generate_simulated_candles(now_ist)
 
         if df.empty or len(df) < 5:
             return
@@ -894,9 +1266,32 @@ class TradingEngine:
 
             action = result.get("action")
             qty = self.config["lot_size"] * self.config["lots"]
+            is_signal_only = bool(self.config.get("signal_only", False))
+            exec_mode = "SIGNAL" if is_signal_only else ("PAPER" if self.config["paper_trading"] else "LIVE")
 
             if self.active_position and result.get("sl") is not None:
-                self.active_position["sl"] = result["sl"]
+                prev_sl = self.active_position.get("sl")
+                new_sl = result["sl"]
+                self.active_position["sl"] = new_sl
+                if (
+                    prev_sl is not None
+                    and float(new_sl) > float(prev_sl)
+                    and float(new_sl) >= float(self.active_position["entry_price"])
+                    and self._last_be_notified_entry != self.active_position["entry_time"]
+                ):
+                    self._last_be_notified_entry = self.active_position["entry_time"]
+                    self._emit_signal_alert(
+                        state="ACTIVE",
+                        title="SL MOVED TO BREAKEVEN+2",
+                        instrument=self.instrument_name,
+                        entry_price=self.active_position["entry_price"],
+                        current_ltp=self.current_ltp,
+                        sl=new_sl,
+                        target=self.active_position["target"],
+                        reason="Trade gained +25 pts — SL trailed to BE+2 (Risk-Free!)",
+                        mode=exec_mode,
+                        entry_time=self.active_position["entry_time"],
+                    )
 
             if action == "BUY_LIMIT":
                 self.active_pending_order = {
@@ -911,8 +1306,9 @@ class TradingEngine:
 
             elif action in ("BUY_MARKET", "FILL"):
                 fill_price = result.get("fill", self.current_ltp)
+                entry_ts = latest_candle_time.strftime("%Y-%m-%d %H:%M:%S")
                 self.active_position = {
-                    "entry_time": latest_candle_time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "entry_time": entry_ts,
                     "entry_price": fill_price,
                     "current_price": fill_price,
                     "sl": result["sl"],
@@ -920,14 +1316,26 @@ class TradingEngine:
                     "entry_reason": result.get("reason", "ENTRY"),
                     "quantity": qty,
                     "unrealized_pnl": 0.0,
-                    "mode": "PAPER" if self.config["paper_trading"] else "LIVE"
+                    "mode": exec_mode
                 }
                 self.active_pending_order = None
 
-                if not self.config["paper_trading"] and self.client.is_connected and self.instrument:
+                if (not is_signal_only) and (not self.config["paper_trading"]) and self.client.is_connected and self.instrument:
                     self.client.place_order(self.instrument, action="BUY", price=fill_price, qty=qty, order_type="MARKET")
 
-                self.log_audit(f"POSITION OPENED: Long {qty} @ ₹{fill_price} | SL: ₹{result['sl']} | Target: ₹{result['target']}", "TRADE")
+                self._emit_signal_alert(
+                    state="ACTIVE",
+                    title="BUY SIGNAL TRIGGERED",
+                    instrument=self.instrument_name,
+                    entry_price=fill_price,
+                    current_ltp=fill_price,
+                    sl=result["sl"],
+                    target=result["target"],
+                    reason=result.get("reason", "ENTRY"),
+                    mode=exec_mode,
+                    entry_time=entry_ts,
+                )
+                self.log_audit(f"[{exec_mode}] POSITION OPENED: Long {qty} @ ₹{fill_price} | SL: ₹{result['sl']} | Target: ₹{result['target']}", "TRADE")
 
             elif action == "CANCEL":
                 self.active_pending_order = None
@@ -954,19 +1362,226 @@ class TradingEngine:
                         "pnl_points": pnl_pts,
                         "pnl_rupees": pnl_rupees,
                         "exit_reason": result["reason"],
-                        "mode": "PAPER" if self.config["paper_trading"] else "LIVE",
+                        "mode": exec_mode,
                         "chart_bars": self._extract_chart_bars(df, self.active_position["entry_time"], exit_time_str)
                     }
 
-                    if not self.config["paper_trading"] and self.client.is_connected and self.instrument:
+                    if (not is_signal_only) and (not self.config["paper_trading"]) and self.client.is_connected and self.instrument:
                         self.client.place_order(self.instrument, action="SELL", price=0.0, qty=qty, order_type="MARKET")
 
                     self.trades.insert(0, trade_record)
                     self.save_trades()
                     self.recompute_metrics()
 
-                    self.log_audit(f"TRADE CLOSED: {result['reason']} @ ₹{exit_price} | P&L: ₹{pnl_rupees:+.2f}", "TRADE")
+                    self._emit_signal_alert(
+                        state="EXITED",
+                        title=f"EXIT SIGNAL ({result['reason']})",
+                        instrument=self.instrument_name,
+                        entry_price=self.active_position["entry_price"],
+                        current_ltp=exit_price,
+                        sl=self.active_position.get("sl"),
+                        target=self.active_position.get("target"),
+                        reason=f"{result['reason']} | P&L: {pnl_pts:+.2f} pts (₹{pnl_rupees:+.2f})",
+                        mode=exec_mode,
+                        entry_time=self.active_position["entry_time"],
+                        pnl_pts=pnl_pts,
+                        pnl_rupees=pnl_rupees,
+                    )
+                    self.log_audit(f"[{exec_mode}] TRADE CLOSED: {result['reason']} @ ₹{exit_price} | P&L: ₹{pnl_rupees:+.2f}", "TRADE")
                     self.active_position = None
+            else:
+                if self.active_position:
+                    ap = self.active_position
+                    pts_now = round(self.current_ltp - float(ap["entry_price"]), 2)
+                    self.live_signal.update({
+                        "state": "ACTIVE",
+                        "current_ltp": round(self.current_ltp, 2),
+                        "sl": ap.get("sl"),
+                        "target": ap.get("target"),
+                        "live_pnl_pts": pts_now,
+                        "live_pnl_rupees": round(pts_now * int(ap["quantity"]), 2),
+                        "updated_at": now_ist.strftime("%H:%M:%S IST"),
+                    })
+                else:
+                    self.live_signal = {
+                        "state": "WATCHING",
+                        "instrument": self.instrument_name,
+                        "current_ltp": round(self.current_ltp, 2),
+                        "vwap": result.get("vwap"),
+                        "message": f"Watching {self.instrument_name} (LTP ₹{self.current_ltp:.2f} | VWAP ₹{result.get('vwap')}) — {result.get('reason')}",
+                        "updated_at": now_ist.strftime("%H:%M:%S IST"),
+                    }
+
+    def _emit_signal_alert(
+        self,
+        state: str,
+        title: str,
+        instrument: str,
+        entry_price: float,
+        current_ltp: float,
+        sl: float | None,
+        target: float | None,
+        reason: str,
+        mode: str = "SIGNAL",
+        entry_time: str = "",
+        pnl_pts: float | None = None,
+        pnl_rupees: float | None = None,
+        sync_telegram: bool = False,
+        chart_bars: list | None = None,
+    ) -> dict:
+        self.signal_seq += 1
+        now_str = datetime.now(IST).strftime("%H:%M:%S IST")
+        qty = int(self.config.get("lot_size", 65)) * int(self.config.get("lots", 1))
+        live_pts = pnl_pts if pnl_pts is not None else round(float(current_ltp) - float(entry_price), 2)
+        live_rs = pnl_rupees if pnl_rupees is not None else round(live_pts * qty, 2)
+
+        self.live_signal = {
+            "seq": self.signal_seq,
+            "state": state,
+            "title": title,
+            "mode": mode,
+            "instrument": instrument,
+            "entry_price": round(float(entry_price), 2),
+            "current_ltp": round(float(current_ltp), 2),
+            "sl": round(float(sl), 2) if sl is not None else None,
+            "target": round(float(target), 2) if target is not None else None,
+            "live_pnl_pts": round(float(live_pts), 2),
+            "live_pnl_rupees": round(float(live_rs), 2),
+            "reason": str(reason),
+            "entry_time": entry_time or now_str,
+            "updated_at": now_str,
+            "message": f"{title}: {instrument} @ ₹{float(entry_price):.2f} | SL ₹{sl} | Target ₹{target}",
+        }
+
+        ep_f = float(entry_price)
+        ltp_f = float(current_ltp)
+        sl_str = f"₹{float(sl):.2f}" if sl is not None else "—"
+        tgt_str = f"₹{float(target):.2f}" if target is not None else "EMA 9 Trail"
+        risk_pts = round(ep_f - float(sl), 1) if sl is not None else None
+        rew_pts = round(float(target) - ep_f, 1) if target is not None else None
+        sl_extra = f" (-{risk_pts:.1f} pt)" if (risk_pts is not None and risk_pts > 0) else ""
+        tgt_extra = f" (+{rew_pts:.1f} pt)" if (rew_pts is not None and rew_pts > 0) else ""
+        rr_txt = f" · R:R 1:{(rew_pts / risk_pts):.2f}" if (risk_pts and rew_pts and risk_pts > 0 and rew_pts > 0) else ""
+        pnl_sign = "+" if live_rs >= 0 else "-"
+        pnl_icon = "🟢" if live_rs >= 0 else "🔴"
+
+        if state == "ACTIVE" and "BREAKEVEN" in title.upper():
+            hdr_icon = "🛡️"
+        elif state == "ACTIVE":
+            hdr_icon = "🚀"
+        elif state == "EXITED":
+            hdr_icon = "✅" if live_rs >= 0 else "🛑"
+        else:
+            hdr_icon = "📡"
+
+        tg_text = (
+            f"{hdr_icon} <b>{title}</b>  <code>[{mode}]</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 <b>{instrument}</b>\n\n"
+            f"🎯 <b>Entry:</b>  <code>₹{ep_f:.2f}</code>\n"
+            f"📈 <b>LTP:</b>    <code>₹{ltp_f:.2f}</code>\n"
+            f"🛑 <b>SL:</b>     <code>{sl_str}</code>{sl_extra}\n"
+            f"🏁 <b>Target:</b> <code>{tgt_str}</code>{tgt_extra}{rr_txt}\n\n"
+            f"{pnl_icon} <b>P&amp;L:</b>    <code>{live_pts:+.2f} pts ({pnl_sign}₹{abs(live_rs):,.2f})</code>\n"
+            f"🧠 <b>Setup:</b>  {reason}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🕒 <i>{now_str} · Ravi VWAP v3.4</i>"
+        )
+        token = self.config.get("telegram_bot_token", "")
+        chat_id = self.config.get("telegram_chat_id", "")
+
+        # Auto-extract last 35 bars from self.last_df when live chart_bars weren't passed explicitly
+        snap_bars = chart_bars
+        if not snap_bars and self.last_df is not None and not self.last_df.empty:
+            try:
+                sub = self.last_df.tail(35)
+                snap_bars = [
+                    {
+                        "time": r["datetime"].strftime("%H:%M"),
+                        "open": round(float(r["open"]), 2),
+                        "high": round(float(r["high"]), 2),
+                        "low": round(float(r["low"]), 2),
+                        "close": round(float(r["close"]), 2),
+                        "volume": int(float(r["volume"] or 0)),
+                        "vwap": round(float(r["vwap"]), 2) if pd.notna(r.get("vwap")) else None,
+                        "ema3": round(float(r["ema3"]), 2) if pd.notna(r.get("ema3")) else None,
+                        "ema9": round(float(r["ema9"]), 2) if pd.notna(r.get("ema9")) else None,
+                        "ema20": round(float(r["ema20"]), 2) if pd.notna(r.get("ema20")) else None,
+                    }
+                    for _, r in sub.iterrows()
+                ]
+            except Exception:
+                snap_bars = None
+
+        def _deliver():
+            if snap_bars:
+                png_path = os.path.join(os.path.dirname(__file__), "data", "reports", "tg_signal_latest.png")
+                ok = render_signal_chart_png(
+                    bars=snap_bars,
+                    instrument=instrument,
+                    entry_price=ep_f,
+                    sl=sl,
+                    target=target,
+                    entry_time=entry_time or now_str,
+                    title=title,
+                    subtitle=f"{reason} · {now_str}",
+                    out_png_path=png_path,
+                    exit_price=ltp_f,
+                    exit_time=now_str if state == "EXITED" else "",
+                    pnl_points=float(live_pts),
+                )
+                if ok:
+                    return send_telegram_photo(token, chat_id, png_path, tg_text)
+            return send_telegram_message(token, chat_id, tg_text)
+
+        if sync_telegram:
+            return _deliver()
+        if token and chat_id:
+            threading.Thread(target=_deliver, daemon=True).start()
+            return {"status": "queued", "message": "Telegram chart alert queued"}
+        return {"status": "skipped", "message": "Telegram not configured"}
+
+    def trigger_test_alert(self) -> dict:
+        """Fires a sample Live Signal Banner + browser chime + live Telegram Chart Snapshot."""
+        sample_bars = None
+        inst = self.instrument_name or "NIFTY 8th DEC 26000 CE"
+        ep, ltp, sl, tgt = 61.15, 95.80, 34.75, None
+        et = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+        reason = "VWAP Breakout + Sorted EMAs + Swing Low SL Marked (Chart Preview)"
+
+        # Use a real trade's candlesticks from history if available for an authentic visual preview
+        for t in self.trades:
+            if t.get("chart_bars"):
+                sample_bars = t["chart_bars"]
+                inst = t.get("instrument") or inst
+                ep = float(t.get("entry_price") or ep)
+                ltp = float(t.get("exit_price") or ltp)
+                sl = t.get("sl")
+                tgt = t.get("target")
+                et = str(t.get("entry_time") or et)
+                reason = str(t.get("entry_reason") or reason)
+                break
+
+        tg_res = self._emit_signal_alert(
+            state="ACTIVE",
+            title="BUY SETUP CHART ALERT",
+            instrument=inst,
+            entry_price=ep,
+            current_ltp=ltp,
+            sl=sl,
+            target=tgt,
+            reason=reason,
+            mode="SIGNAL" if self.config.get("signal_only") else ("PAPER" if self.config.get("paper_trading") else "LIVE"),
+            entry_time=et,
+            sync_telegram=True,
+            chart_bars=sample_bars,
+        )
+        self.log_audit(f"Test Live Signal Chart Alert triggered (Telegram: {tg_res.get('status')})", "SYSTEM")
+        return {
+            "status": "success",
+            "live_signal": self.live_signal,
+            "telegram": tg_res,
+        }
 
     def _generate_simulated_candles(self, now_ist: datetime) -> pd.DataFrame:
         today_915 = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
@@ -1086,3 +1701,125 @@ class TradingEngine:
                 except Exception:
                     pass
         return items
+
+    def get_live_indicator_chart(self, side: str = "AUTO") -> dict:
+        """
+        Returns live 3-minute candlesticks + VWAP + EMA 3/9/20 + live Entry/SL/Target overlays
+        for the auto-selected ATM option strike (or active trade contract) so the dashboard
+        chart acts as a real-time Ravi Algo Indicator.
+        """
+        from pya3 import Instrument
+
+        side_u = (side or "AUTO").strip().upper()
+        now_ist = datetime.now(IST)
+
+        if not self.client.is_connected:
+            return {"status": "error", "message": "Connect Alice Blue to view the live indicator chart."}
+
+        # Determine NIFTY 50 Spot & live ATM strike
+        idx_inst = Instrument(exchange="NSE", token=26000, symbol="NIFTY", name="Nifty 50", expiry="", lot_size=1)
+        spot_df = self.client.get_historical_candles(idx_inst, from_dt=now_ist - timedelta(days=7), to_dt=now_ist, interval="3", indices=True)
+        spot_price = float(spot_df["close"].iloc[-1]) if not spot_df.empty else float(self.config.get("strike", 25800))
+        atm = int(round(spot_price / 50.0) * 50)
+
+        chosen_inst = None
+        chosen_name = None
+        active_pos = self.active_position
+
+        # If AUTO and there is an active live trade/signal, lock chart onto that exact contract
+        if side_u == "AUTO" and active_pos and self._active_inst is not None:
+            chosen_inst = self._active_inst
+            chosen_name = self.instrument_name
+        else:
+            opt_choice = "PE" if side_u == "PE" else "CE"
+            if side_u == "AUTO" and not spot_df.empty and len(spot_df) >= 2:
+                # Auto-pick stronger side based on Spot intraday direction (close vs day open)
+                today_s = spot_df["datetime"].dt.strftime("%Y-%m-%d").iloc[-1]
+                tday_spot = spot_df[spot_df["datetime"].dt.strftime("%Y-%m-%d") == today_s]
+                if not tday_spot.empty:
+                    opt_choice = "CE" if float(tday_spot["close"].iloc[-1]) >= float(tday_spot["open"].iloc[0]) else "PE"
+            inst, disp, _ = self.client.resolve_nfo_instrument("NIFTY", atm, opt_choice)
+            chosen_inst = inst
+            chosen_name = disp or f"NIFTY {atm} {opt_choice}"
+
+        if not chosen_inst:
+            return {"status": "error", "message": f"Could not resolve active NIFTY {atm} option contract."}
+
+        df = self.client.get_historical_candles(chosen_inst, from_dt=now_ist - timedelta(days=7), to_dt=now_ist, interval="3")
+        if df.empty:
+            return {"status": "error", "message": f"No live 3-min candles returned for {chosen_name} (if after midnight, re-login to Alice Blue before 09:15 IST)."}
+
+        strat = self._make_live_strategy()
+        df = strat.calculate_indicators(df)
+        latest_day = df["datetime"].dt.strftime("%Y-%m-%d").iloc[-1]
+        day_df = df[df["datetime"].dt.strftime("%Y-%m-%d") == latest_day].tail(75).reset_index(drop=True)
+        if day_df.empty:
+            day_df = df.tail(65).reset_index(drop=True)
+
+        # Refresh live LTP if available
+        ltp = float(day_df["close"].iloc[-1])
+        info = self.client.get_scrip_info(chosen_inst)
+        if info:
+            try:
+                live_p = float(info.get("LTP") or info.get("ltp") or 0)
+                if live_p > 0:
+                    ltp = live_p
+            except Exception:
+                pass
+
+        bars = []
+        for _, r in day_df.iterrows():
+            bars.append({
+                "time": r["datetime"].strftime("%H:%M"),
+                "open": round(float(r["open"]), 2),
+                "high": round(float(r["high"]), 2),
+                "low": round(float(r["low"]), 2),
+                "close": round(float(r["close"]), 2),
+                "volume": int(float(r["volume"] or 0)),
+                "vwap": round(float(r["vwap"]), 2) if pd.notna(r.get("vwap")) else None,
+                "ema3": round(float(r["ema3"]), 2) if pd.notna(r.get("ema3")) else None,
+                "ema9": round(float(r["ema9"]), 2) if pd.notna(r.get("ema9")) else None,
+                "ema20": round(float(r["ema20"]), 2) if pd.notna(r.get("ema20")) else None,
+            })
+
+        # Determine if active position or latest live signal matches this chart
+        has_active = bool(active_pos and (side_u == "AUTO" or chosen_name == self.instrument_name))
+        entry_price = float(active_pos["entry_price"]) if has_active else None
+        sl = float(active_pos["sl"]) if (has_active and active_pos.get("sl") is not None) else None
+        target = float(active_pos["target"]) if (has_active and active_pos.get("target") is not None) else None
+        entry_time = str(active_pos.get("entry_time") or "") if has_active else ""
+        entry_reason = str(active_pos.get("entry_reason") or "") if has_active else ""
+        state = "ACTIVE" if has_active else "WATCHING"
+
+        # If no real active_position, also reflect an active test signal when user clicked TEST ALERT
+        if not has_active and self.live_signal.get("state") == "ACTIVE" and self.live_signal.get("entry_price") is not None:
+            if side_u == "AUTO" and str(self.live_signal.get("instrument", "")) == str(chosen_name):
+                entry_price = float(self.live_signal["entry_price"])
+                sl = self.live_signal.get("sl")
+                target = self.live_signal.get("target")
+                entry_time = str(self.live_signal.get("entry_time") or "")
+                entry_reason = str(self.live_signal.get("reason") or "")
+                state = "ACTIVE"
+
+        last_vwap = bars[-1]["vwap"] if bars else None
+        return {
+            "status": "success",
+            "is_live": True,
+            "side": side_u,
+            "state": state,
+            "instrument": chosen_name,
+            "spot_price": round(spot_price, 2),
+            "atm_strike": atm,
+            "session_date": latest_day,
+            "ltp": round(ltp, 2),
+            "vwap": last_vwap,
+            "entry_price": entry_price,
+            "exit_price": None,
+            "sl": sl,
+            "target": target,
+            "entry_time": entry_time,
+            "exit_time": "",
+            "entry_reason": entry_reason,
+            "updated_at": now_ist.strftime("%H:%M:%S IST"),
+            "chart_bars": bars,
+        }

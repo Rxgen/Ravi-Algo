@@ -19,10 +19,13 @@ import pytz
 IST = pytz.timezone("Asia/Kolkata")
 
 MODE_COMBINED = "Combined: Trend (ADX>=23) + Aligned Scalp (25/15)"
+MODE_COMBINED_RUNNER = "Combined v3.6: Uncapped EMA9/20 Runner"
+MODE_PRO_RUNNER = "Pro v3.7: Trend-Dominance + EMA20 Runner"
+MODE_PURE_V40 = "Pure v4.0: Zero-ADX VWAP + EMA20 Rally Rider"
 MODE_ALIGNED_SCALP = "Aligned Scalper (25pt Tgt / 15pt SL)"
 MODE_TREND_RUNNER = "Trend Runner (60pt + EMA9 Trail)"
 MODE_LEGACY_2PART = "2-Part (Trend 75pt / Scalp 18pt)"
-V34_MODES = (MODE_COMBINED, MODE_ALIGNED_SCALP, MODE_TREND_RUNNER)
+V34_MODES = (MODE_COMBINED, MODE_COMBINED_RUNNER, MODE_PRO_RUNNER, MODE_PURE_V40, MODE_ALIGNED_SCALP, MODE_TREND_RUNNER)
 
 
 class RaviVWAPStrategy:
@@ -175,6 +178,8 @@ class RaviVWAPStrategy:
             return self.round_to_tick(planned + 1.5 * risk)
         if self.exit_mode in ("60pt + EMA9 Trail", MODE_TREND_RUNNER):
             return self.round_to_tick(planned + 60.0)
+        if self.exit_mode in (MODE_COMBINED_RUNNER, MODE_PRO_RUNNER, MODE_PURE_V40):
+            return None
         if self.exit_mode == MODE_COMBINED:
             pts = self.trend_target if regime == "TREND" else self.scalp_target
             return self.round_to_tick(planned + float(pts))
@@ -251,7 +256,8 @@ class RaviVWAPStrategy:
             left_ok = all(all_bars.loc[pivot_idx - k, "low"] >= p_low for k in range(1, self.left + 1))
             right_ok = all(all_bars.loc[pivot_idx + k, "low"] > p_low for k in range(1, self.right + 1))
 
-            if left_ok and right_ok and p_day == bar_day and p_low < p_vwap:
+            swing_vwap_ok = (p_low <= p_vwap + 3.0) if self.exit_mode == MODE_PURE_V40 else (p_low < p_vwap)
+            if left_ok and right_ok and p_day == bar_day and swing_vwap_ok:
                 self.swing = p_low
                 self.swing_time = all_bars.loc[pivot_idx, "datetime"]
 
@@ -274,6 +280,47 @@ class RaviVWAPStrategy:
                 return self._close_trade(events, "EXIT_TARGET", self.active_target, f"Target Hit @ {self.active_target}")
 
             gain = self.max_fav_price - self.entry_price
+
+            # Pure v4.0 Rally Rider: Swing Low SL protects initial dips (no premature -6pt VWAP stopout);
+            # once up +25pt, hold strictly above VWAP (3m Close < VWAP); after +85pt parabolic surge, protect with EMA20.
+            if self.exit_mode == MODE_PURE_V40:
+                if gain >= 85.0 and row["close"] < row["ema20"]:
+                    exit_price = round(float(row["close"]), 2)
+                    return self._close_trade(events, "EXIT_TRAIL", exit_price, f"EMA20 Parabolic Exit (>+85) @ {exit_price}")
+                if gain >= 25.0 and row["close"] < row["vwap"]:
+                    exit_price = round(float(row["close"]), 2)
+                    return self._close_trade(events, "EXIT_VWAP_CLOSE", exit_price, f"VWAP Close Exit @ {exit_price}")
+
+            # Pro v3.7 EMA20 Runner Trail (BE+2 at +25, +25 lock at +45, exit on 3m Close < EMA20 after +35)
+            if self.exit_mode == MODE_PRO_RUNNER:
+                if gain >= 45.0:
+                    lock_sl = self.round_to_tick(self.entry_price + 25.0)
+                    if self.active_sl is None or lock_sl > self.active_sl:
+                        self.active_sl = lock_sl
+                        events["sl"] = self.active_sl
+                elif gain >= 25.0:
+                    be_sl = self.round_to_tick(self.entry_price + 2.0)
+                    if self.active_sl is None or be_sl > self.active_sl:
+                        self.active_sl = be_sl
+                        events["sl"] = self.active_sl
+                if gain >= 35.0 and row["close"] < row["ema20"]:
+                    exit_price = round(float(row["close"]), 2)
+                    return self._close_trade(events, "EXIT_TRAIL", exit_price, f"EMA20 Runner Exit @ {exit_price}")
+
+            # v3.6 Uncapped Runner Trail (Lock +20 at +25, trail EMA9 <= +50, EMA20 > +50)
+            if self.exit_mode == MODE_COMBINED_RUNNER:
+                if gain >= 25.0:
+                    lock_sl = self.round_to_tick(self.entry_price + 20.0)
+                    if self.active_sl is None or lock_sl > self.active_sl:
+                        self.active_sl = lock_sl
+                        events["sl"] = self.active_sl
+                    cur_gain = float(row["close"]) - self.entry_price
+                    if cur_gain > 50.0 and row["close"] < row["ema20"]:
+                        exit_price = round(float(row["close"]), 2)
+                        return self._close_trade(events, "EXIT_TRAIL", exit_price, f"EMA20 Runner Exit @ {exit_price}")
+                    if cur_gain <= 50.0 and row["close"] < row["ema9"]:
+                        exit_price = round(float(row["close"]), 2)
+                        return self._close_trade(events, "EXIT_TRAIL", exit_price, f"EMA9 Runner Exit @ {exit_price}")
 
             # Trend trailing exits (BE+2 at +25, EMA9 Trail after +35)
             is_ema9_trend = (
@@ -347,7 +394,8 @@ class RaviVWAPStrategy:
         wick_ratio = ((row["high"] - row["close"]) / rng) if rng > 0 else 1.0
         above = max(0.0, min(1.0, (row["close"] - max(row["open"], row["vwap"])) / body)) if body > 0 else 0.0
 
-        sorted_ema = (row["ema3"] > row["ema9"]) and (row["ema9"] > row["ema20"])
+        ema9_gt_20 = float(row["ema9"]) > float(row["ema20"])
+        sorted_ema = ema9_gt_20 if self.exit_mode == MODE_PURE_V40 else ((row["ema3"] > row["ema9"]) and (row["ema9"] > row["ema20"]))
         e20_slope_raw = row.get("ema20_slope") if hasattr(row, "get") else getattr(row, "ema20_slope", np.nan)
         ema20_rising = (e20_slope_raw is not None) and (not pd.isna(e20_slope_raw)) and (float(e20_slope_raw) > 0)
 
@@ -367,8 +415,8 @@ class RaviVWAPStrategy:
         if self.pending and ((row["low"] <= self.pending_sl) or (row["close"] < row["vwap"]) or (not entry_window_ok)):
             self.pending = False
 
-        # For Combined/Scalper modes, pullback scalps above VWAP don't require self.swing when aligned
-        needs_below_vwap_swing = self.exit_mode not in (MODE_COMBINED, MODE_ALIGNED_SCALP)
+        # For Combined/Scalper/Pure v4.0 modes, above-VWAP sorted pullbacks don't require a prior below-VWAP swing
+        needs_below_vwap_swing = self.exit_mode not in (MODE_COMBINED, MODE_ALIGNED_SCALP, MODE_PURE_V40)
 
         if self.pending and (bar_idx > self.signal_bar_idx) and follow and (sorted_ema or self.allow_early):
             candidate = True
@@ -425,7 +473,15 @@ class RaviVWAPStrategy:
             pdi_val = float(pdi_raw) if (pdi_raw is not None and not pd.isna(pdi_raw)) else None
             mdi_val = float(mdi_raw) if (mdi_raw is not None and not pd.isna(mdi_raw)) else None
 
-            vol_ok = (self.min_vol_ratio <= 0) or (vr_val is None) or (vr_val >= self.min_vol_ratio)
+            trend_dom_vol_ok = (
+                (self.exit_mode == MODE_PRO_RUNNER)
+                and sorted_ema
+                and (body_ratio >= 0.65)
+                and (vr_val is not None and vr_val >= 0.85)
+                and (adx_val is not None and adx_val >= 30.0)
+                and (pdi_val is not None and mdi_val is not None and pdi_val >= 2.5 * max(mdi_val, 0.1))
+            )
+            vol_ok = (self.min_vol_ratio <= 0) or (vr_val is None) or (vr_val >= self.min_vol_ratio) or trend_dom_vol_ok
             di_ok = (pdi_val is None) or (mdi_val is None) or (pdi_val > mdi_val)
             squeeze_ignition = (
                 (vr_val is not None and vr_val >= 2.0)
@@ -440,7 +496,55 @@ class RaviVWAPStrategy:
             entry_ok = False
             skip_msg = None
 
-            if self.exit_mode == MODE_COMBINED:
+            if self.exit_mode == MODE_PURE_V40:
+                # 2-EMA (9 EMA > 20 EMA, NO 3 EMA):
+                # Scenario 1: VWAP Base Coil / VWAP Retest (real Swing Low <= VWAP+3, risk <= 40, <= VWAP+30)
+                # Scenario 2: Non-Retest 9 EMA Pause Continuation (after 10:15, 9 EMA > VWAP, 20 EMA rising, risk 15-30)
+                swing_risk = (planned - candidate_sl) if candidate_sl is not None else 999.0
+                tested_ema9 = (
+                    (float(row["low"]) <= float(row["ema9"]) + 4.0)
+                    or (prev_row is not None and float(prev_row["low"]) <= float(prev_row["ema9"]) + 4.0)
+                )
+                dist_above_ema9 = planned - float(row["ema9"])
+
+                # Strict 9 EMA > 20 EMA trap blocker (blocks single-candle traps like 10 Dec 26000 CE 09:27)
+                if not ema9_gt_20:
+                    skip_msg = f"SKIP v4.0 (9EMA <= 20EMA trap guard, +VWAP {dist_above_vwap:.1f})"
+                # Scenario 1: VWAP Base Coil / VWAP-Touch Retest with REAL Swing Low SL (<= max_risk, default 40 pts)
+                elif (
+                    (self.swing is not None)
+                    and (candidate_sl is not None)
+                    and (candidate_sl <= float(row["vwap"]) + 3.0)
+                    and (0 < swing_risk <= self.max_risk)
+                    and (0 < dist_above_vwap <= 30.0)
+                ):
+                    chosen_regime = "TREND"
+                    chosen_sl = candidate_sl
+                    entry_ok = True
+                # Scenario 2: Runaway Non-Retest 9 EMA Pause Continuation (after 10:15 IST, never came back to VWAP)
+                elif (
+                    (bar_minute >= 615)
+                    and ema20_rising
+                    and (float(row["ema9"]) > float(row["vwap"]))
+                    and tested_ema9
+                    and (float(row["close"]) > float(row["ema9"]))
+                    and (0 < dist_above_ema9 <= 22.0)
+                    and (dist_above_vwap > 25.0)
+                ):
+                    prev_low = float(prev_row["low"]) if prev_row is not None else float(row["low"])
+                    raw_ema_sl = min(float(row["low"]), prev_low, float(row["ema20"])) - self.buffer
+                    ema_risk = planned - raw_ema_sl
+                    if ema_risk < 15.0:
+                        raw_ema_sl = planned - 15.0
+                    elif ema_risk > 30.0:
+                        raw_ema_sl = planned - 30.0
+                    chosen_regime = "TREND"
+                    chosen_sl = self.round_to_tick(raw_ema_sl)
+                    entry_ok = True
+                else:
+                    skip_msg = f"SKIP v4.0 (+VWAP {dist_above_vwap:.1f}, Risk {swing_risk:.1f}, 9>20={ema9_gt_20})"
+
+            elif self.exit_mode in (MODE_COMBINED, MODE_COMBINED_RUNNER, MODE_PRO_RUNNER):
                 # Leg A: High-ADX Trend Runner (requires below-VWAP swing, ADX >= trend_min_adx, MR <= max_risk)
                 swing_risk = (planned - candidate_sl) if candidate_sl is not None else 999.0
                 trend_adx_ok = (adx_val is None) or (adx_val >= self.trend_min_adx and di_ok)

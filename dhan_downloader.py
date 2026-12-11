@@ -79,24 +79,21 @@ def fetch_spot_1m(token: str, start_dt: datetime, end_dt: datetime) -> pd.DataFr
 
 def fetch_rolling_option_1m(
     token: str,
-    start_dt: datetime,
-    end_dt: datetime,
+    trading_days: list[str],
     strike_label: str = "ATM",
     opt_type: str = "CALL",
     expiry_flag: str = "WEEK",
     expiry_code: int = 1,
 ) -> pd.DataFrame:
     """
-    Fetches 1-min expired NIFTY option candles from Dhan /v2/charts/rollingoption in 30-day chunks.
-    strike_label examples: 'ATM', 'ATM+1', 'ATM-1'
-    opt_type: 'CALL' or 'PUT'
+    Fetches 1-min expired NIFTY option candles from Dhan /v2/charts/rollingoption
+    day-by-day for the exact NSE trading dates in spot_df.
     """
     frames = []
-    cur = start_dt
     side_key = "ce" if opt_type == "CALL" else "pe"
+    ok_days = 0
 
-    while cur < end_dt:
-        nxt = min(cur + timedelta(days=29), end_dt)
+    for dstr in trading_days:
         payload = {
             "exchangeSegment": "NSE_FNO",
             "interval": "1",
@@ -107,33 +104,38 @@ def fetch_rolling_option_1m(
             "strike": strike_label,
             "drvOptionType": opt_type,
             "requiredData": ["open", "high", "low", "close", "volume", "oi", "spot", "strike"],
-            "fromDate": cur.strftime("%Y-%m-%d"),
-            "toDate": nxt.strftime("%Y-%m-%d"),
+            "fromDate": dstr,
+            "toDate": dstr,
         }
-        resp = requests.post(f"{BASE_URL}/charts/rollingoption", json=payload, headers=_headers(token), timeout=25)
-        if resp.status_code != 200:
-            print(f"[{opt_type} {strike_label}] HTTP {resp.status_code} ({cur.date()} -> {nxt.date()}): {resp.text[:200]}")
-        else:
-            raw = resp.json()
-            leg = (raw.get("data") or {}).get(side_key) or {}
-            ts = leg.get("timestamp") or []
-            if ts:
-                df = pd.DataFrame({
-                    "datetime": pd.to_datetime(ts, unit="s", utc=True).tz_convert(IST),
-                    "open": leg.get("open", []),
-                    "high": leg.get("high", []),
-                    "low": leg.get("low", []),
-                    "close": leg.get("close", []),
-                    "volume": leg.get("volume", [0] * len(ts)),
-                    "oi": leg.get("oi", [0] * len(ts)),
-                    "spot": leg.get("spot", [0.0] * len(ts)),
-                    "strike": leg.get("strike", [0.0] * len(ts)),
-                })
-                frames.append(df)
-                print(f"[{opt_type} {strike_label}] {cur.date()} -> {nxt.date()}: {len(df)} bars")
-        cur = nxt + timedelta(days=1)
-        time.sleep(0.5)
+        for attempt in range(2):
+            resp = requests.post(f"{BASE_URL}/charts/rollingoption", json=payload, headers=_headers(token), timeout=20)
+            if resp.status_code == 429:
+                time.sleep(1.5)
+                continue
+            break
 
+        if resp.status_code != 200:
+            continue
+        raw = resp.json()
+        leg = (raw.get("data") or {}).get(side_key) or {}
+        ts = leg.get("timestamp") or []
+        if ts:
+            df = pd.DataFrame({
+                "datetime": pd.to_datetime(ts, unit="s", utc=True).tz_convert(IST),
+                "open": leg.get("open", []),
+                "high": leg.get("high", []),
+                "low": leg.get("low", []),
+                "close": leg.get("close", []),
+                "volume": leg.get("volume", [0] * len(ts)),
+                "oi": leg.get("oi", [0] * len(ts)),
+                "spot": leg.get("spot", [0.0] * len(ts)),
+                "strike": leg.get("strike", [0.0] * len(ts)),
+            })
+            frames.append(df)
+            ok_days += 1
+        time.sleep(0.22)
+
+    print(f"[{opt_type} {strike_label}] Downloaded {ok_days}/{len(trading_days)} sessions")
     if not frames:
         return pd.DataFrame()
     out = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["datetime"]).sort_values("datetime")
@@ -156,12 +158,19 @@ def main():
 
     print(f"Downloading NIFTY 1m data from {start_dt.date()} to {end_dt.date()} -> {OUT_DIR}")
 
-    spot_df = fetch_spot_1m(args.token, start_dt, end_dt)
-    saved = []
-    if not spot_df.empty:
-        p = os.path.join(OUT_DIR, "NIFTY50_SPOT_1m.csv")
-        spot_df.to_csv(p, index=False)
-        saved.append("NIFTY50_SPOT_1m.csv")
+    spot_path = os.path.join(OUT_DIR, "NIFTY50_SPOT_1m.csv")
+    if os.path.isfile(spot_path) and os.path.getsize(spot_path) > 100_000:
+        spot_df = pd.read_csv(spot_path)
+        spot_df["datetime"] = pd.to_datetime(spot_df["datetime"])
+        print(f"[SPOT] Reusing existing {len(spot_df):,} bars from {spot_path}")
+    else:
+        spot_df = fetch_spot_1m(args.token, start_dt, end_dt)
+        if not spot_df.empty:
+            spot_df.to_csv(spot_path, index=False)
+
+    saved = ["NIFTY50_SPOT_1m.csv"] if not spot_df.empty else []
+    trading_days = sorted(spot_df["datetime"].dt.strftime("%Y-%m-%d").unique().tolist()) if not spot_df.empty else []
+    print(f"Found {len(trading_days)} trading sessions ({trading_days[0] if trading_days else '?'} -> {trading_days[-1] if trading_days else '?'})")
 
     # ATM CE/PE + ITM-1 (ATM-1 for CALL, ATM+1 for PUT)
     combos = [
@@ -172,7 +181,7 @@ def main():
     ]
     total_rows = len(spot_df)
     for stk_lbl, otype, fname in combos:
-        df = fetch_rolling_option_1m(args.token, start_dt, end_dt, strike_label=stk_lbl, opt_type=otype)
+        df = fetch_rolling_option_1m(args.token, trading_days, strike_label=stk_lbl, opt_type=otype)
         if not df.empty:
             df.to_csv(os.path.join(OUT_DIR, fname), index=False)
             saved.append(fname)

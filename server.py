@@ -36,6 +36,34 @@ def get_dashboard():
         return FileResponse(index_file)
     return {"message": "Algo Dashboard Server running. Static index.html not found."}
 
+@app.get("/dhan-backtest")
+def get_dhan_backtest_page():
+    page = os.path.join(STATIC_DIR, "dhan_backtest.html")
+    if os.path.exists(page):
+        return FileResponse(page)
+    return JSONResponse(status_code=404, content={"message": "Dhan backtest page not found."})
+
+@app.get("/playbook")
+def get_playbook_page():
+    page = os.path.join(STATIC_DIR, "playbook.html")
+    if os.path.exists(page):
+        return FileResponse(page)
+    return JSONResponse(status_code=404, content={"message": "Playbook page not found."})
+
+@app.get("/api/dhan-backtest/data")
+def get_dhan_backtest_data():
+    dhan_dir = os.path.join(os.path.dirname(__file__), "data", "archive", "dhan")
+    sc_path = os.path.join(dhan_dir, "dhan_3m_v36_scorecard.json")
+    tr_path = os.path.join(dhan_dir, "dhan_3m_v36_trades.json")
+    scorecard, trades = {}, []
+    if os.path.isfile(sc_path):
+        with open(sc_path, "r", encoding="utf-8") as f:
+            scorecard = json.load(f)
+    if os.path.isfile(tr_path):
+        with open(tr_path, "r", encoding="utf-8") as f:
+            trades = json.load(f)
+    return {"scorecard": scorecard, "trades": trades}
+
 @app.get("/api/status")
 def get_status():
     win_rate = 0.0
@@ -49,10 +77,13 @@ def get_status():
         "balance": alice_client.balance,
         "engine_running": engine.is_running,
         "paper_trading": engine.config["paper_trading"],
+        "signal_only": bool(engine.config.get("signal_only", False)),
         "instrument_name": engine.instrument_name,
         "ltp": engine.current_ltp,
         "active_position": engine.active_position,
         "active_pending_order": engine.active_pending_order,
+        "live_signal": engine.live_signal,
+        "signal_seq": engine.signal_seq,
         "total_pnl": round(engine.total_pnl, 2),
         "win_rate": win_rate,
         "total_trades": total_closed,
@@ -178,6 +209,11 @@ def archive_alice_expiry(req: ArchiveExpiryReq = ArchiveExpiryReq()):
 def list_archives():
     return {"archives": engine.list_archives()}
 
+@app.post("/api/alerts/test")
+def test_live_alert():
+    """Fires a test Live Signal Banner + browser chime + optional Telegram delivery check."""
+    return engine.trigger_test_alert()
+
 @app.post("/api/trades/clear")
 def clear_trades():
     engine.clear_trades()
@@ -185,6 +221,10 @@ def clear_trades():
 
 class ConfigUpdate(BaseModel):
     paper_trading: bool | None = None
+    signal_only: bool | None = None
+    sound_alerts: bool | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
     symbol: str | None = None
     strike: int | None = None
     option_type: str | None = None
@@ -200,6 +240,9 @@ class ConfigUpdate(BaseModel):
     max_daily_trades: int | None = None
     max_daily_sl: int | None = None
     spot_bos_filter: bool | None = None
+    spot_or_breakout_filter: bool | None = None
+    entry_cutoff_hm: str | None = None
+    max_option_price: float | None = None
 
 @app.post("/api/config")
 def update_config(cfg: ConfigUpdate):
@@ -241,6 +284,11 @@ def get_market_map():
 @app.get("/api/weekly-scorecard")
 def get_weekly_scorecard():
     return engine.last_weekly_scorecard or {}
+
+@app.get("/api/live-chart")
+def get_live_chart(side: str = "AUTO"):
+    """Returns live 3-min option candlesticks + Ravi Algo Indicator overlays for auto-selected ATM strike."""
+    return engine.get_live_indicator_chart(side=side)
 
 @app.get("/api/report")
 def get_trade_report(download: int = 0):

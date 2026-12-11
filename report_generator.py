@@ -109,6 +109,10 @@ def _build_trade_svg(trade: dict) -> str:
         prices.extend([b["high"], b["low"]])
         if b.get("vwap") is not None:
             prices.append(b["vwap"])
+        if b.get("ema9") is not None:
+            prices.append(b["ema9"])
+        if b.get("ema20") is not None:
+            prices.append(b["ema20"])
 
     if not prices:
         return ""
@@ -207,9 +211,8 @@ def _build_trade_svg(trade: dict) -> str:
                 svg.append(f'<polyline fill="none" stroke="{color}" stroke-width="{width}" points="{" ".join(p_list)}"/>')
 
         polyline("vwap", "#0f172a", "2.0")
-        polyline("ema20", "#f59e0b", "1.3")
-        polyline("ema9", "#0ea5e9", "1.3")
-        polyline("ema3", "#ef4444", "1.3")
+        polyline("ema20", "#f59e0b", "1.5")
+        polyline("ema9", "#0ea5e9", "1.5")
 
         for idx, b in enumerate(bars):
             x = x_of(idx)
@@ -229,8 +232,8 @@ def _build_trade_svg(trade: dict) -> str:
             axis_tags.append({"raw_y": y_of(last_bar["vwap"]), "bg": "#0f172a", "label": f"VW {float(last_bar['vwap']):.1f}"})
         if last_bar.get("ema9") is not None:
             axis_tags.append({"raw_y": y_of(last_bar["ema9"]), "bg": "#0284c7", "label": f"E9 {float(last_bar['ema9']):.1f}"})
-        if last_bar.get("ema3") is not None:
-            axis_tags.append({"raw_y": y_of(last_bar["ema3"]), "bg": "#dc2626", "label": f"E3 {float(last_bar['ema3']):.1f}"})
+        if last_bar.get("ema20") is not None:
+            axis_tags.append({"raw_y": y_of(last_bar["ema20"]), "bg": "#d97706", "label": f"E20 {float(last_bar['ema20']):.1f}"})
 
         if entry_idx is not None:
             ex, ey = x_of(entry_idx), y_of(entry_price)
@@ -426,7 +429,6 @@ def generate_html_report(trades: list, config: dict, market_map: dict | None = N
             {svg_chart}
             <div class="legend">
               <span><i style="background:#0f172a"></i>VWAP</span>
-              <span><i style="background:#ef4444"></i>EMA 3</span>
               <span><i style="background:#0ea5e9"></i>EMA 9</span>
               <span><i style="background:#f59e0b"></i>EMA 20</span>
               <span><i style="background:#16a34a"></i>Target</span>
@@ -831,4 +833,135 @@ def generate_decision_journal_html(trades: list, config: dict, market_map: dict 
 </body>
 </html>
 """
+
+
+def render_signal_chart_png(
+    bars: list,
+    instrument: str,
+    entry_price: float,
+    sl: float | None,
+    target: float | None,
+    entry_time: str,
+    title: str,
+    subtitle: str,
+    out_png_path: str,
+    exit_price: float | None = None,
+    exit_time: str = "",
+    pnl_points: float = 0.0,
+) -> bool:
+    """
+    Renders a crisp 900x480 TradingView-style candlestick PNG snapshot with
+    VWAP, EMA 3/9/20, BUY marker, and Swing Low SL line for instant Telegram delivery.
+    """
+    import os
+    import subprocess
+    import tempfile
+
+    if not bars:
+        return False
+
+    browser = None
+    for c in [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]:
+        if os.path.isfile(c):
+            browser = c
+            break
+    if not browser:
+        return False
+
+    trade_obj = {
+        "instrument": instrument,
+        "entry_price": float(entry_price),
+        "exit_price": float(exit_price) if exit_price is not None else float(bars[-1]["close"]),
+        "sl": sl,
+        "target": target,
+        "entry_time": entry_time,
+        "exit_time": exit_time,
+        "pnl_points": pnl_points,
+        "chart_bars": bars[-40:],
+    }
+    svg_chart = _build_trade_svg(trade_obj)
+    sl_txt = f"₹{float(sl):.2f}" if sl is not None else "—"
+    tgt_txt = f"₹{float(target):.2f}" if target is not None else "EMA 20 Runner"
+
+    snap_html = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{ width: 900px; height: 465px; overflow: hidden; background: #0f172a; font-family: 'Segoe UI', system-ui, sans-serif; padding: 12px; }}
+  .card {{ background: #ffffff; border-radius: 10px; overflow: hidden; height: 441px; display: flex; flex-direction: column; }}
+  .hdr {{ background: #0f172a; color: #f8fafc; padding: 9px 14px; display: flex; justify-content: space-between; align-items: center; }}
+  .hdr h2 {{ font-size: 14px; font-weight: 800; }}
+  .hdr .sub {{ font-size: 10.5px; color: #94a3b8; margin-top: 2px; }}
+  .pills {{ display: flex; gap: 8px; font-family: Consolas, monospace; font-size: 11px; font-weight: 700; }}
+  .p-buy {{ background: #2563eb; color: #fff; padding: 3px 8px; border-radius: 5px; }}
+  .p-sl {{ background: #e11d48; color: #fff; padding: 3px 8px; border-radius: 5px; }}
+  .p-tgt {{ background: #16a34a; color: #fff; padding: 3px 8px; border-radius: 5px; }}
+  .chart-wrap {{ flex: 1; padding: 6px 10px 4px 10px; background: #ffffff; }}
+  svg {{ width: 100%; height: 350px; display: block; }}
+  .legend {{ padding: 4px 14px 7px 14px; font-size: 10px; color: #475569; display: flex; gap: 14px; border-top: 1px solid #e2e8f0; }}
+  .sw {{ display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 4px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="hdr">
+      <div>
+        <h2>{html.escape(title)} &middot; {html.escape(instrument)}</h2>
+        <div class="sub">{html.escape(subtitle)}</div>
+      </div>
+      <div class="pills">
+        <span class="p-buy">BUY ₹{float(entry_price):.2f}</span>
+        <span class="p-sl">SL {sl_txt}</span>
+        <span class="p-tgt">TGT {tgt_txt}</span>
+      </div>
+    </div>
+    <div class="chart-wrap">{svg_chart}</div>
+    <div class="legend">
+      <span><i class="sw" style="background:#0f172a"></i>VWAP</span>
+      <span><i class="sw" style="background:#0ea5e9"></i>EMA 9</span>
+      <span><i class="sw" style="background:#f59e0b"></i>EMA 20</span>
+      <span><i class="sw" style="background:#e11d48"></i>Swing Low SL</span>
+      <span><i class="sw" style="background:#16a34a"></i>Target</span>
+    </div>
+  </div>
+</body>
+</html>"""
+
+    os.makedirs(os.path.dirname(out_png_path), exist_ok=True)
+    tmp_html = out_png_path.replace(".png", ".html")
+    with open(tmp_html, "w", encoding="utf-8") as f:
+        f.write(snap_html)
+
+    profile_dir = os.path.join(tempfile.gettempdir(), "ravi_vwap_tg_snap_profile")
+    os.makedirs(profile_dir, exist_ok=True)
+    file_url = "file:///" + tmp_html.replace("\\", "/")
+
+    try:
+        subprocess.run(
+            [
+                browser,
+                "--headless=new",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                "--window-size=900,465",
+                f"--user-data-dir={profile_dir}",
+                f"--screenshot={out_png_path}",
+                file_url,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+        return os.path.isfile(out_png_path) and os.path.getsize(out_png_path) > 5000
+    except Exception:
+        return False
+
 
